@@ -204,6 +204,16 @@ static const char *optional_device_extensions[] = {
     // Needed to import a swapchain image allocated on another device.
     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
     VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+#ifdef VK_EXT_queue_family_foreign
+    /*
+     * Needed to hand such an image back to the compositor properly. The
+     * consumer is a different vendor's driver, so the transfer has to be to
+     * VK_QUEUE_FAMILY_FOREIGN_EXT rather than VK_QUEUE_FAMILY_EXTERNAL:
+     * EXTERNAL lets a driver assume a compatible Vulkan implementation on the
+     * other side, which is exactly the assumption that does not hold here.
+     */
+    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+#endif
 #endif
 #ifdef VK_KHR_timeline_semaphore
     VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,

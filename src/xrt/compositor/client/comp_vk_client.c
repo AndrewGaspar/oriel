@@ -788,7 +788,25 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		    .oldLayout = barrier_optimal_layout,
 		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 		    .srcQueueFamilyIndex = vk->main_queue->family_index,
-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+		    /*
+		     * Who is being handed the image.
+		     *
+		     * VK_QUEUE_FAMILY_EXTERNAL says "another queue family outside
+		     * this instance, on an implementation compatible with mine",
+		     * which lets a driver leave the image in a private layout the
+		     * peer is assumed to understand. On the same device that is
+		     * true and harmless -- and, since nothing acquires it, it has
+		     * never had to be true.
+		     *
+		     * Across a device boundary it is not true: the compositor's
+		     * driver is another vendor's. VK_QUEUE_FAMILY_FOREIGN_EXT is
+		     * the transfer that says so, and obliges this driver to leave
+		     * the memory in the state the modifier advertises rather than
+		     * one only it can read. The compositor performs the matching
+		     * acquire; both halves name the same two layouts, as a queue
+		     * family ownership transfer with a layout change requires.
+		     */
+		    .dstQueueFamilyIndex = c->cross_device ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
 		    .image = sc->base.images[i],
 		    .subresourceRange = subresource_range,
 		};
