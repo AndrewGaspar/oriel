@@ -52,6 +52,36 @@ snprint_luid(char *str, size_t size, xrt_luid_t *luid)
 	}
 }
 
+static bool
+is_uuid_set(const xrt_uuid_t *uuid)
+{
+	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
+
+	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
+}
+
+bool
+oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
+{
+	if (sys == NULL || sys->xsysc == NULL) {
+		return false;
+	}
+
+	const struct xrt_system_compositor_info *info = &sys->xsysc->info;
+
+	/*
+	 * Both have to be reported for the question to have an answer. A
+	 * compositor that fills in neither, or only one, is not telling us that
+	 * the client belongs elsewhere -- it is telling us nothing, and the
+	 * historical single device behaviour is what it expects.
+	 */
+	if (!is_uuid_set(&info->compositor_vk_deviceUUID) || !is_uuid_set(&info->client_vk_deviceUUID)) {
+		return false;
+	}
+
+	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
+}
+
 
 /*
  *
@@ -612,6 +642,14 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
 	char suggested_uuid_str[UUID_STR_SIZE] = {0};
 	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), &sys->xsysc->info.client_vk_deviceUUID);
 
+	/*
+	 * Every device this instance can see, accumulated so that not finding
+	 * the suggested one can say what it did find instead. Without it the
+	 * only clue is a UUID that matched nothing.
+	 */
+	char enumerated[1024] = {0};
+	size_t enumerated_used = 0;
+
 	enum u_logging_level log_level = debug_get_log_option_compositor_log();
 	int gpu_index = -1;
 	for (uint32_t i = 0; i < count; i++) {
@@ -631,8 +669,20 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
 		static_assert(ARRAY_SIZE(pdidp.deviceUUID) == XRT_UUID_SIZE, "array size mismatch");
 
 		char buffer[UUID_STR_SIZE] = {0};
+		snprint_uuid(buffer, ARRAY_SIZE(buffer), (xrt_uuid_t *)pdidp.deviceUUID);
+
+		const size_t enumerated_left = ARRAY_SIZE(enumerated) - enumerated_used;
+		if (enumerated_left > 1) {
+			int written = snprintf(enumerated + enumerated_used, enumerated_left,
+			                       "\n\t#%u: %s\n\t    uuid: %s", i, pdp2.properties.deviceName, buffer);
+			// snprintf reports what it would have written, so clamp.
+			if (written > 0) {
+				enumerated_used +=
+				    ((size_t)written < enumerated_left) ? (size_t)written : enumerated_left - 1;
+			}
+		}
+
 		if (log_level <= U_LOGGING_DEBUG) {
-			snprint_uuid(buffer, ARRAY_SIZE(buffer), (xrt_uuid_t *)pdidp.deviceUUID);
 			oxr_log(log, "GPU: #%d, uuid: %s", i, buffer);
 			if (pdidp.deviceLUIDValid == VK_TRUE) {
 				snprint_luid(buffer, ARRAY_SIZE(buffer), (xrt_luid_t *)pdidp.deviceLUID);
@@ -650,7 +700,38 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
 	}
 
 	if (gpu_index == -1) {
-		oxr_warn(log, "Did not find runtime suggested GPU, fall back to GPU 0\n\tuuid: %s", suggested_uuid_str);
+		/*
+		 * Falling back to device 0 and only whispering about it is how a
+		 * misconfiguration turns into a bug report about vkAllocateMemory.
+		 * The application goes on to build its device on whatever happened
+		 * to be first, binds it, and fails much later and somewhere else.
+		 *
+		 * When the runtime is deliberately pointing the client at a
+		 * different GPU than the compositor's, not finding that GPU is a
+		 * configuration error and nothing good follows from guessing: the
+		 * client silently renders on the wrong device, which is the exact
+		 * outcome the configuration existed to prevent. Say so and stop.
+		 *
+		 * Otherwise keep the fallback -- some setups legitimately cannot
+		 * see the compositor's device -- but make it loud and name every
+		 * device that was actually enumerated.
+		 */
+		if (oxr_vk_suggests_cross_device_client(sys)) {
+			free(phys);
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE,
+			                 "The runtime is configured to render clients on a different GPU than the "
+			                 "compositor, but the suggested GPU is not among the %u device(s) this "
+			                 "VkInstance can see. Check the client-GPU configuration, and any ICD "
+			                 "filtering (VK_DRIVER_FILES / VK_ICD_FILENAMES) applied to this "
+			                 "process.\n\tsuggested uuid: %s\n\tenumerated:%s",
+			                 count, suggested_uuid_str, enumerated);
+		}
+
+		oxr_warn(log,
+		         "Did not find the runtime suggested GPU among the %u device(s) this VkInstance can see, "
+		         "falling back to GPU 0. Rendering will happen on a device the compositor did not ask "
+		         "for.\n\tsuggested uuid: %s\n\tenumerated:%s",
+		         count, suggested_uuid_str, enumerated);
 		gpu_index = 0;
 	}
 

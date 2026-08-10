@@ -446,9 +446,25 @@ oxr_xrCreateVulkanDeviceKHR(XrInstance instance,
 	sys->vk_get_instance_proc_addr = createInfo->pfnGetInstanceProcAddr;
 
 	if (sys->suggested_vulkan_physical_device != createInfo->vulkanPhysicalDevice) {
-		return oxr_error(&log, XR_ERROR_HANDLE_INVALID,
-		                 "createInfo->vulkanPhysicalDevice must be the device "
-		                 "returned by xrGetVulkanGraphicsDeviceKHR");
+		/*
+		 * See the same relaxation in oxr_session.c: where the runtime
+		 * points clients at a GPU other than the compositor's, using a
+		 * different physical device is the intent. The device this call
+		 * creates is the one the client compositor will measure against
+		 * the compositor's UUID, so letting it through is safe and letting
+		 * it through quietly is not.
+		 */
+		if (!oxr_vk_suggests_cross_device_client(sys)) {
+			return oxr_error(&log, XR_ERROR_HANDLE_INVALID,
+			                 "createInfo->vulkanPhysicalDevice must be the device "
+			                 "returned by xrGetVulkanGraphicsDeviceKHR");
+		}
+
+		oxr_warn(&log,
+		         "createInfo->vulkanPhysicalDevice %p is not the device %p returned by "
+		         "xrGetVulkanGraphicsDeviceKHR. Allowed because this runtime suggests a client GPU "
+		         "separate from the compositor's.",
+		         (void *)createInfo->vulkanPhysicalDevice, (void *)sys->suggested_vulkan_physical_device);
 	}
 
 	// createInfo->vulkanAllocator can be NULL

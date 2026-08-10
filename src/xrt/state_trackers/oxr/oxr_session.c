@@ -1285,10 +1285,40 @@ oxr_session_create_impl(struct oxr_logger *log,
 		if (sys->suggested_vulkan_physical_device != vulkan->physicalDevice) {
 			char *fn = sys->inst->extensions.KHR_vulkan_enable ? "xrGetVulkanGraphicsDeviceKHR"
 			                                                   : "xrGetVulkanGraphicsDevice2KHR";
-			return oxr_error(
-			    log, XR_ERROR_VALIDATION_FAILURE,
-			    "XrGraphicsBindingVulkanKHR::physicalDevice %p must match device %p specified by %s",
-			    (void *)vulkan->physicalDevice, (void *)sys->suggested_vulkan_physical_device, fn);
+
+			/*
+			 * When the runtime is deliberately suggesting a GPU other
+			 * than the compositor's, a client on a device of its own
+			 * choosing is the point of the exercise, not a mistake, so
+			 * this stops being a rejection. Applications that build
+			 * their VkDevice themselves -- anything going through a
+			 * translation layer, which is most of what runs here -- pick
+			 * a physical device by their own rules and never consult
+			 * what the runtime suggested.
+			 *
+			 * Nothing downstream needs the two to be equal: the client
+			 * compositor compares the device it is actually handed
+			 * against the compositor's UUID and decides from that
+			 * whether swapchain images have to cross a device boundary.
+			 * An application that picks the compositor's own device just
+			 * gets the ordinary same-device path.
+			 *
+			 * It is still worth saying out loud, since a client that
+			 * ignored the suggestion by accident pays for the crossing.
+			 */
+			if (!oxr_vk_suggests_cross_device_client(sys)) {
+				return oxr_error(
+				    log, XR_ERROR_VALIDATION_FAILURE,
+				    "XrGraphicsBindingVulkanKHR::physicalDevice %p must match device %p specified "
+				    "by %s",
+				    (void *)vulkan->physicalDevice, (void *)sys->suggested_vulkan_physical_device, fn);
+			}
+
+			oxr_warn(log,
+			         "XrGraphicsBindingVulkanKHR::physicalDevice %p is not the device %p suggested by "
+			         "%s. Allowed because this runtime suggests a client GPU separate from the "
+			         "compositor's, but the application chose a third device of its own.",
+			         (void *)vulkan->physicalDevice, (void *)sys->suggested_vulkan_physical_device, fn);
 		}
 
 		ret = oxr_session_allocate_and_init(log, sys, OXR_SESSION_GRAPHICS_EXT_VULKAN, out_session);

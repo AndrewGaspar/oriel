@@ -932,6 +932,20 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
                             VkDevice *vulkanDevice,
                             VkResult *vulkanResult);
 
+/*!
+ * Is the runtime pointing Vulkan clients at a different GPU than the one the
+ * compositor itself renders on?
+ *
+ * Answered from the two UUIDs in @ref xrt_system_compositor_info, which is the
+ * same question the client compositor asks itself before it changes how
+ * swapchain images are allocated and shared. Where this is true the graphics
+ * binding identity checks have to permit a divergent VkPhysicalDevice, because
+ * a client using a device other than the compositor's is the intent rather than
+ * the error.
+ */
+bool
+oxr_vk_suggests_cross_device_client(struct oxr_system *sys);
+
 XrResult
 oxr_vk_get_physical_device(struct oxr_logger *log,
                            struct oxr_instance *inst,
