@@ -909,6 +909,21 @@ struct xrt_swapchain_create_info
 	 */
 	uint32_t format_count;
 	uint32_t formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT];
+
+	/*!
+	 * Set when the client that will render into these images does so on a
+	 * different graphics device than the compositor that allocates them.
+	 *
+	 * The allocator then has to produce images both devices can agree on:
+	 * on Linux that means a dma-buf with an explicit DRM format modifier
+	 * instead of an opaque, tiled, same-device-only allocation. The
+	 * resulting modifier and plane layout travel back to the client in
+	 * @ref xrt_image_native so it can build a matching image.
+	 *
+	 * False keeps the historical behaviour exactly, and is the only value
+	 * anything but a deliberately cross-device client ever sets.
+	 */
+	bool cross_device;
 };
 
 /*!
@@ -2178,6 +2193,31 @@ struct xrt_compositor_d3d12
  */
 
 /*!
+ * Layout of one memory plane of a native image.
+ *
+ * A direct echo of the subset of VkSubresourceLayout that a DRM format
+ * modifier import needs; deliberately not Vulkan-typed so it can cross the IPC
+ * boundary with the rest of @ref xrt_image_native.
+ *
+ * @ingroup xrt_iface comp
+ * @see xrt_image_native
+ */
+struct xrt_image_plane_layout
+{
+	//! Byte offset of the plane from the start of the memory.
+	uint64_t offset;
+
+	//! Byte size of the plane, informational: importers must not pass it on.
+	uint64_t size;
+
+	//! Bytes between the start of two consecutive rows.
+	uint64_t row_pitch;
+
+	//! Bytes between the start of two consecutive array layers, 0 if only one.
+	uint64_t array_pitch;
+};
+
+/*!
  * A single image of a swapchain based on native buffer handles.
  *
  * @ingroup xrt_iface comp
@@ -2203,6 +2243,30 @@ struct xrt_image_native
 	 * Is the image created with a dedicated allocation or not.
 	 */
 	bool use_dedicated_allocation;
+
+	/*!
+	 * DRM format modifier the exporter created the image with.
+	 *
+	 * Only meaningful when @ref plane_count is non-zero.
+	 */
+	uint64_t drm_format_modifier;
+
+	/*!
+	 * Number of valid entries in @ref planes.
+	 *
+	 * Zero — what every allocator produced before cross-device support, and
+	 * what every same-device allocation still produces — means the handle
+	 * carries no explicit layout and has to be imported the historical,
+	 * opaque, same-device way. Non-zero means the handle is a dma-buf
+	 * created with @ref drm_format_modifier, and an importer has to
+	 * describe that exact layout to its own driver.
+	 *
+	 * Zero is therefore the safe value for a zero-initialised struct.
+	 */
+	uint32_t plane_count;
+
+	//! Per memory plane layout, first @ref plane_count entries valid.
+	struct xrt_image_plane_layout planes[XRT_MAX_IMAGE_PLANES];
 
 	/*!
 	 * Is the native buffer handle a DXGI handle?

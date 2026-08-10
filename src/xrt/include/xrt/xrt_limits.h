@@ -58,6 +58,13 @@
 #define XRT_MAX_SWAPCHAIN_FORMATS 16
 
 /*!
+ * Max number of memory planes a native image can be made of.
+ *
+ * Matches the maximum DRM format modifier plane count.
+ */
+#define XRT_MAX_IMAGE_PLANES 4
+
+/*!
  * Max number of plane orientations that can be requested at a time.
  */
 #define XRT_MAX_PLANE_ORIENTATIONS_EXT 256

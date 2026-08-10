@@ -1298,13 +1298,16 @@ vk_create_image_from_native(struct vk_bundle *vk,
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
 
 static VkResult
-get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
+get_device_memory_handle(struct vk_bundle *vk,
+                         VkDeviceMemory device_memory,
+                         VkExternalMemoryHandleTypeFlagBits handle_type,
+                         xrt_graphics_buffer_handle_t *out_handle)
 {
 	// vkGetMemoryFdKHR parameter
 	VkMemoryGetFdInfoKHR fd_info = {
 	    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
 	    .memory = device_memory,
-	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
+	    .handleType = handle_type,
 	};
 
 	int fd;
@@ -1323,8 +1326,13 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 
 static VkResult
-get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
+get_device_memory_handle(struct vk_bundle *vk,
+                         VkDeviceMemory device_memory,
+                         VkExternalMemoryHandleTypeFlagBits handle_type,
+                         xrt_graphics_buffer_handle_t *out_handle)
 {
+	(void)handle_type;
+
 	// vkGetMemoryAndroidHardwareBufferANDROID parameter
 	VkMemoryGetAndroidHardwareBufferInfoANDROID ahb_info = {
 	    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
@@ -1346,14 +1354,17 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
 
 static VkResult
-get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
+get_device_memory_handle(struct vk_bundle *vk,
+                         VkDeviceMemory device_memory,
+                         VkExternalMemoryHandleTypeFlagBits handle_type,
+                         xrt_graphics_buffer_handle_t *out_handle)
 {
 	// vkGetMemoryWin32HandleKHR parameter
 	VkMemoryGetWin32HandleInfoKHR win32_info = {
 	    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
 	    .pNext = NULL,
 	    .memory = device_memory,
-	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
+	    .handleType = handle_type,
 	};
 
 	HANDLE handle = NULL;
@@ -1373,9 +1384,10 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
 XRT_CHECK_RESULT VkResult
 vk_get_native_handle_from_device_memory(struct vk_bundle *vk,
                                         VkDeviceMemory device_memory,
+                                        VkExternalMemoryHandleTypeFlagBits handle_type,
                                         xrt_graphics_buffer_handle_t *out_handle)
 {
-	return get_device_memory_handle(vk, device_memory, out_handle);
+	return get_device_memory_handle(vk, device_memory, handle_type, out_handle);
 }
 
 VkResult

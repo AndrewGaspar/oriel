@@ -53,18 +53,145 @@ struct format_list_helper
  */
 
 static VkExternalMemoryHandleTypeFlags
-get_image_memory_handle_type(void)
+get_image_memory_handle_type(const struct xrt_swapchain_create_info *info)
 {
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+	/*
+	 * OPAQUE_FD memory is only importable on a device whose deviceUUID and
+	 * driverUUID match the exporter's, so a client on another device needs
+	 * the one handle type the spec places no such restriction on.
+	 */
+	if (info != NULL && info->cross_device) {
+		return VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	}
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
 #else
 #error "need port"
 #endif
 }
+
+/*!
+ * DRM_FORMAT_MOD_LINEAR, spelled out so this file needs no libdrm header.
+ *
+ * The only modifier every driver pair on a heterogeneous machine has been
+ * observed to share; see the cross-vendor modifier intersection measured for
+ * this work.
+ */
+#define VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR 0ULL
+
+/*!
+ * Can this bundle actually allocate the cross-device images @p info asks for?
+ */
+static bool
+is_cross_device(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info)
+{
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+	return info->cross_device && vk->has_EXT_external_memory_dma_buf && vk->has_EXT_image_drm_format_modifier;
+#else
+	(void)vk;
+	(void)info;
+	return false;
+#endif
+}
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+/*!
+ * How many memory planes a given DRM format modifier uses for this format.
+ *
+ * Needed because vkGetImageDrmFormatModifierPropertiesEXT reports which
+ * modifier the driver picked but not how many planes it implies.
+ */
+static bool
+get_modifier_plane_count(struct vk_bundle *vk, VkFormat format, uint64_t modifier, uint32_t *out_plane_count)
+{
+	VkDrmFormatModifierPropertiesListEXT list = {
+	    .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+	};
+	VkFormatProperties2 props = {
+	    .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+	    .pNext = &list,
+	};
+
+	vk->vkGetPhysicalDeviceFormatProperties2(vk->physical_device, format, &props);
+	if (list.drmFormatModifierCount == 0) {
+		return false;
+	}
+
+	VkDrmFormatModifierPropertiesEXT *mods =
+	    U_TYPED_ARRAY_CALLOC(VkDrmFormatModifierPropertiesEXT, list.drmFormatModifierCount);
+	if (mods == NULL) {
+		return false;
+	}
+
+	list.pDrmFormatModifierProperties = mods;
+	vk->vkGetPhysicalDeviceFormatProperties2(vk->physical_device, format, &props);
+
+	bool found = false;
+	for (uint32_t i = 0; i < list.drmFormatModifierCount; i++) {
+		if (mods[i].drmFormatModifier != modifier) {
+			continue;
+		}
+		*out_plane_count = mods[i].drmFormatModifierPlaneCount;
+		found = true;
+		break;
+	}
+
+	free(mods);
+
+	return found;
+}
+
+/*!
+ * Read back the modifier and the per plane layout of a just created and bound
+ * modifier image, so an importer on another device can reproduce the layout.
+ */
+static VkResult
+fill_in_modifier_layout(struct vk_bundle *vk, VkFormat format, struct vk_image *image)
+{
+	VkImageDrmFormatModifierPropertiesEXT mod_props = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+	};
+
+	VkResult ret = vk->vkGetImageDrmFormatModifierPropertiesEXT(vk->device, image->handle, &mod_props);
+	VK_CHK_AND_RET(ret, "vkGetImageDrmFormatModifierPropertiesEXT");
+
+	uint32_t plane_count = 0;
+	if (!get_modifier_plane_count(vk, format, mod_props.drmFormatModifier, &plane_count)) {
+		VK_ERROR(vk, "Driver returned modifier 0x%" PRIx64 " that it does not itself list for format %s",
+		         mod_props.drmFormatModifier, vk_format_string(format));
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	if (plane_count == 0 || plane_count > XRT_MAX_IMAGE_PLANES) {
+		VK_ERROR(vk, "Modifier 0x%" PRIx64 " has an unusable plane count %u", mod_props.drmFormatModifier,
+		         plane_count);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	static const VkImageAspectFlagBits plane_aspects[XRT_MAX_IMAGE_PLANES] = {
+	    VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+	    VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
+	    VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT,
+	    VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT,
+	};
+
+	for (uint32_t i = 0; i < plane_count; i++) {
+		VkImageSubresource subresource = {
+		    .aspectMask = plane_aspects[i],
+		};
+		vk->vkGetImageSubresourceLayout(vk->device, image->handle, &subresource, &image->plane_layouts[i]);
+	}
+
+	image->drm_format_modifier = mod_props.drmFormatModifier;
+	image->plane_count = plane_count;
+
+	return VK_SUCCESS;
+}
+#endif
 
 static void
 add_format_non_dup(struct format_list_helper *flh, VkFormat format)
@@ -83,9 +210,14 @@ add_format_non_dup(struct format_list_helper *flh, VkFormat format)
 	flh->formats[flh->format_count++] = format;
 }
 
+static void
+destroy_image(struct vk_bundle *vk, struct vk_image *image);
+
 static VkResult
 create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, struct vk_image *out_image)
 {
+	U_ZERO(out_image);
+
 	// This is the format we allocate the image in, can be changed further down.
 	VkFormat image_format = (VkFormat)info->format;
 	VkImageCreateFlags image_create_flags = 0;
@@ -96,6 +228,19 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	    info->bits);                                               //
 	if (image_usage == 0) {
 		U_LOG_E("create_image: Unsupported swapchain usage flags");
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+
+	/*
+	 * A cross-device image has to be a dma-buf with an explicit DRM format
+	 * modifier; there is no graceful degradation here, because an image
+	 * allocated the ordinary way simply cannot be imported by the other
+	 * device and would fail later and much less legibly.
+	 */
+	const bool cross_device = is_cross_device(vk, info);
+	if (info->cross_device && !cross_device) {
+		U_LOG_E("create_image: cross device images need %s and %s",
+		        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
 
@@ -159,7 +304,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	 * Create the image.
 	 */
 
-	VkExternalMemoryHandleTypeFlags memory_handle_type = get_image_memory_handle_type();
+	VkExternalMemoryHandleTypeFlags memory_handle_type = get_image_memory_handle_type(info);
 
 	VkExternalMemoryImageCreateInfoKHR external_memory_image_create_info = {
 	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_KHR,
@@ -223,6 +368,16 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	}
 #endif
 
+	/*
+	 * VUID-VkImageCreateInfo-tiling-02353: a mutable format modifier image
+	 * must carry a non-empty view format list. An app is allowed to ask for
+	 * mutable formats without naming any, so seed the list with the image's
+	 * own format rather than failing the swapchain.
+	 */
+	if (cross_device && has_mutable_usage && flh.format_count == 0) {
+		add_format_non_dup(&flh, image_format);
+	}
+
 #ifdef VK_KHR_image_format_list
 	VkImageFormatListCreateInfoKHR image_format_list_create_info = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
@@ -236,6 +391,19 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 #else
 	if (flh.format_count != 0) {
 		VK_WARN(vk, "VK_KHR_image_format_list not supported");
+	}
+#endif
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+	const uint64_t linear_modifier = VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR;
+	VkImageDrmFormatModifierListCreateInfoEXT modifier_list_create_info = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+	    .drmFormatModifierCount = 1,
+	    .pDrmFormatModifiers = &linear_modifier,
+	};
+
+	if (cross_device) {
+		CHAIN(modifier_list_create_info);
 	}
 #endif
 
@@ -253,7 +421,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	    .mipLevels = info->mip_count,
 	    .arrayLayers = info->array_size * info->face_count,
 	    .samples = VK_SAMPLE_COUNT_1_BIT,
-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+	    .tiling = cross_device ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
 	    .usage = image_usage,
 	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -363,6 +531,16 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	out_image->memory = device_memory;
 	out_image->size = memory_requirements.memoryRequirements.size;
 	out_image->use_dedicated_allocation = use_dedicated_allocation;
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+	if (cross_device) {
+		ret = fill_in_modifier_layout(vk, image_format, out_image);
+		if (ret != VK_SUCCESS) {
+			destroy_image(vk, out_image);
+			return ret;
+		}
+	}
+#endif
 
 	return ret;
 }
@@ -530,7 +708,11 @@ vk_ic_get_handles(struct vk_bundle *vk,
 
 	size_t i = 0;
 	for (; i < vkic->image_count && i < max_handles; i++) {
-		ret = vk_get_native_handle_from_device_memory(vk, vkic->images[i].memory, &out_handles[i]);
+		ret = vk_get_native_handle_from_device_memory( //
+		    vk,                                        //
+		    vkic->images[i].memory,                    //
+		    get_image_memory_handle_type(&vkic->info), //
+		    &out_handles[i]);                          //
 		VK_CHK_ONLY_PRINT(ret, "vk_get_native_handle_from_device_memory");
 		if (ret != VK_SUCCESS) {
 			break;

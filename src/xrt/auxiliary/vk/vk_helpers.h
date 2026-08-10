@@ -942,6 +942,7 @@ vk_init_from_given(struct vk_bundle *vk,
                    bool external_semaphore_fd_enabled,
                    bool timeline_semaphore_enabled,
                    bool image_format_list_enabled,
+                   bool dma_buf_modifier_enabled,
                    bool debug_utils_enabled,
                    enum u_logging_level log_level);
 
@@ -1035,6 +1036,9 @@ vk_create_image_from_native(struct vk_bundle *vk,
  *
  * @param vk Vulkan bundle
  * @param device_memory The memory to get the handle of
+ * @param handle_type Which external handle type to export as; must be one the
+ *                    memory was allocated exportable for. On Linux either
+ *                    OPAQUE_FD (same device only) or DMA_BUF.
  * @param[out] out_handle A pointer to the handle to populate
  *
  * @ingroup aux_vk
@@ -1042,6 +1046,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
 XRT_CHECK_RESULT VkResult
 vk_get_native_handle_from_device_memory(struct vk_bundle *vk,
                                         VkDeviceMemory device_memory,
+                                        VkExternalMemoryHandleTypeFlagBits handle_type,
                                         xrt_graphics_buffer_handle_t *out_handle);
 
 /*!

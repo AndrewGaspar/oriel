@@ -138,6 +138,7 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	    vk->instance,                                            //
 	    vkGetInstanceProcAddr,                                   //
 	    vk->physical_device,                                     //
+	    NULL,                                                    // compositor_deviceUUID
 	    vk->device,
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)          //
 	    vk->external.fence_sync_fd,              //
@@ -151,6 +152,7 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 #error "Need port for fence sync handles checkers"
 #endif
 	    vk->has_KHR_image_format_list, // image_format_list_enabled
+	    false,                         // dma_buf_modifier_enabled
 	    false,                         // debug_utils_enabled
 	    false,                         // renderdoc_enabled
 	    vk->main_queue->family_index,  //

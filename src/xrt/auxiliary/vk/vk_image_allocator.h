@@ -30,6 +30,19 @@ struct vk_image
 	VkDeviceMemory memory;
 	VkDeviceSize size;
 	bool use_dedicated_allocation;
+
+	/*!
+	 * DRM format modifier the image was created with, only valid when
+	 * @ref plane_count is non-zero — that is, when the image was allocated
+	 * for cross-device use with VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT.
+	 */
+	uint64_t drm_format_modifier;
+
+	//! Number of valid entries in @ref plane_layouts, zero when not a modifier image.
+	uint32_t plane_count;
+
+	//! Per memory plane layout, as queried from the created image.
+	VkSubresourceLayout plane_layouts[XRT_MAX_IMAGE_PLANES];
 };
 
 struct vk_image_collection

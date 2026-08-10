@@ -80,6 +80,15 @@ struct client_vk_compositor
 
 	struct vk_cmd_pool pool;
 
+	/*!
+	 * Does this client render on a different device than the compositor?
+	 *
+	 * Decided once, from the two deviceUUIDs, at creation time. Drives both
+	 * how swapchain images have to be allocated (dma-buf with an explicit
+	 * DRM format modifier) and which per frame sync path may be used.
+	 */
+	bool cross_device;
+
 	bool renderdoc_enabled;
 	VkCommandBuffer dcb;
 };
@@ -105,11 +114,13 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
                             VkInstance instance,
                             PFN_vkGetInstanceProcAddr getProc,
                             VkPhysicalDevice physicalDevice,
+                            const xrt_uuid_t *compositor_deviceUUID,
                             VkDevice device,
                             bool external_fence_fd_enabled,
                             bool external_semaphore_fd_enabled,
                             bool timeline_semaphore_enabled,
                             bool image_format_list_enabled,
+                            bool dma_buf_modifier_enabled,
                             bool debug_utils_enabled,
                             bool renderdoc_enabled,
                             uint32_t queueFamilyIndex,

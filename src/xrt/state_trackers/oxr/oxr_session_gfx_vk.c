@@ -88,6 +88,20 @@ oxr_session_populate_vk(struct oxr_logger *log,
 	bool debug_utils_enabled = false;
 	bool renderdoc_enabled = false;
 
+	/*
+	 * Needed to import a swapchain image the compositor allocated on
+	 * another device. Vulkan cannot be asked which extensions an
+	 * application enabled, so this follows the same shape as the external
+	 * fence and semaphore flags above: the runtime lists them as required
+	 * for XR_KHR_vulkan_enable and enables them itself when it built the
+	 * device for XR_KHR_vulkan_enable2, so on Linux assume they are on.
+	 */
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+	bool dma_buf_modifier_enabled = true;
+#else
+	bool dma_buf_modifier_enabled = false;
+#endif
+
 
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
 	if (sys->inst->extensions.KHR_vulkan_enable && sys->inst->extensions.KHR_vulkan_enable2 &&
@@ -145,11 +159,13 @@ oxr_session_populate_vk(struct oxr_logger *log,
 	    next->instance,                                          //
 	    vkGetInstanceProcAddr,                                   //
 	    next->physicalDevice,                                    //
+	    &sys->xsysc->info.compositor_vk_deviceUUID,              //
 	    next->device,                                            //
 	    external_fence_fd_enabled,                               //
 	    external_semaphore_fd_enabled,                           //
 	    timeline_semaphore_enabled,                              //
 	    image_format_list_enabled,                               //
+	    dma_buf_modifier_enabled,                                //
 	    debug_utils_enabled,                                     //
 	    renderdoc_enabled,                                       //
 	    next->queueFamilyIndex,                                  //

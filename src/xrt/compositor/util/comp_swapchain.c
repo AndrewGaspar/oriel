@@ -539,6 +539,22 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
 		sc->base.images[i].handle = handles[i];
 		sc->base.images[i].size = sc->vkic.images[i].size;
 		sc->base.images[i].use_dedicated_allocation = sc->vkic.images[i].use_dedicated_allocation;
+
+		/*
+		 * Zero plane_count for an ordinary allocation, so an importer
+		 * on the same device keeps taking the historical path.
+		 */
+		sc->base.images[i].drm_format_modifier = sc->vkic.images[i].drm_format_modifier;
+		sc->base.images[i].plane_count = sc->vkic.images[i].plane_count;
+		for (uint32_t p = 0; p < sc->vkic.images[i].plane_count && p < XRT_MAX_IMAGE_PLANES; p++) {
+			const VkSubresourceLayout *from = &sc->vkic.images[i].plane_layouts[p];
+			struct xrt_image_plane_layout *to = &sc->base.images[i].planes[p];
+
+			to->offset = from->offset;
+			to->size = from->size;
+			to->row_pitch = from->rowPitch;
+			to->array_pitch = from->arrayPitch;
+		}
 	}
 
 	xrt_result_t res = do_post_create_vulkan_setup(vk, info, sc);

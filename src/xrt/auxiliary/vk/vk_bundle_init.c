@@ -1179,6 +1179,7 @@ vk_init_from_given(struct vk_bundle *vk,
                    bool external_semaphore_fd_enabled,
                    bool timeline_semaphore_enabled,
                    bool image_format_list_enabled,
+                   bool dma_buf_modifier_enabled,
                    bool debug_utils_enabled,
                    enum u_logging_level log_level)
 {
@@ -1222,6 +1223,17 @@ vk_init_from_given(struct vk_bundle *vk,
 	// Vulkan does not let us read what extensions was enabled.
 	if (image_format_list_enabled) {
 		vk->has_KHR_image_format_list = image_format_list_enabled;
+	}
+
+	/*
+	 * Vulkan does not let us read what extensions was enabled. These two go
+	 * together: they are what a swapchain image has to be allocated and
+	 * imported with when the compositor and the client are on different
+	 * devices, and neither is any use without the other.
+	 */
+	if (dma_buf_modifier_enabled) {
+		vk->has_EXT_external_memory_dma_buf = true;
+		vk->has_EXT_image_drm_format_modifier = true;
 	}
 
 #ifdef VK_KHR_timeline_semaphore

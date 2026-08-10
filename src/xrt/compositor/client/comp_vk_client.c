@@ -671,6 +671,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	struct xrt_swapchain_create_info xinfo = *info;
 	xinfo.bits |= xsccp.extra_bits;
 
+	/*
+	 * Tell the allocator, which lives on the compositor's device, that
+	 * these images have to be importable by ours.
+	 */
+	xinfo.cross_device = c->cross_device;
+
 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
 	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
 
@@ -803,16 +809,70 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	return XRT_SUCCESS;
 }
 
+/*!
+ * Is this client's Vulkan device a different device than the compositor's?
+ *
+ * Answered from the two deviceUUIDs rather than from anything the caller
+ * believes, because the whole point is that a mismatch changes which external
+ * handle types are even legal: OPAQUE_FD memory and OPAQUE_FD semaphores are
+ * specified to be importable only where deviceUUID and driverUUID match, and a
+ * failed cross-vendor OPAQUE_FD import has been observed to leave the
+ * importing device in a degraded state. So the identity is established up
+ * front and the doomed negotiation is never attempted.
+ */
+static bool
+determine_cross_device(struct client_vk_compositor *c, const xrt_uuid_t *compositor_deviceUUID)
+{
+	struct vk_bundle *vk = &c->vk;
+
+	if (compositor_deviceUUID == NULL) {
+		// Caller does not know, keep the historical behaviour.
+		return false;
+	}
+
+	/*
+	 * Nothing read xrt_system_compositor_info::compositor_vk_deviceUUID
+	 * before this, so a compositor that never filled it in would look like
+	 * a device that differs from every client and quietly move all of them
+	 * onto the cross device paths. An all zero UUID means "not set".
+	 */
+	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
+	if (memcmp(compositor_deviceUUID->data, zero_uuid.data, XRT_UUID_SIZE) == 0) {
+		VK_WARN(vk, "The compositor did not report a device UUID, assuming the client is on the same device");
+		return false;
+	}
+
+	VkPhysicalDeviceIDProperties id_props = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+	};
+	VkPhysicalDeviceProperties2 props = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+	    .pNext = &id_props,
+	};
+
+	vk->vkGetPhysicalDeviceProperties2(vk->physical_device, &props);
+
+	if (memcmp(id_props.deviceUUID, compositor_deviceUUID->data, XRT_UUID_SIZE) == 0) {
+		return false;
+	}
+
+	VK_INFO(vk, "Client and compositor are on different Vulkan devices, using cross device swapchains");
+
+	return true;
+}
+
 struct client_vk_compositor *
 client_vk_compositor_create(struct xrt_compositor_native *xcn,
                             VkInstance instance,
                             PFN_vkGetInstanceProcAddr getProc,
                             VkPhysicalDevice physicalDevice,
+                            const xrt_uuid_t *compositor_deviceUUID,
                             VkDevice device,
                             bool external_fence_fd_enabled,
                             bool external_semaphore_fd_enabled,
                             bool timeline_semaphore_enabled,
                             bool image_format_list_enabled,
+                            bool dma_buf_modifier_enabled,
                             bool debug_utils_enabled,
                             bool renderdoc_enabled,
                             uint32_t queueFamilyIndex,
@@ -870,6 +930,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	    external_semaphore_fd_enabled, // external_semaphore_fd_enabled
 	    timeline_semaphore_enabled,    // timeline_semaphore_enabled
 	    image_format_list_enabled,     // image_format_list_enabled
+	    dma_buf_modifier_enabled,      // dma_buf_modifier_enabled
 	    debug_utils_enabled,           // debug_utils_enabled
 	    log_level);                    // log_level
 	if (ret != VK_SUCCESS) {
@@ -880,6 +941,8 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	if (ret != VK_SUCCESS) {
 		goto err_free;
 	}
+
+	c->cross_device = determine_cross_device(c, compositor_deviceUUID);
 
 	ret = vk_cmd_pool_init(&c->vk, &c->pool, 0);
 	if (ret != VK_SUCCESS) {
