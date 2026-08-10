@@ -1081,8 +1081,12 @@ err_image:
  * The generic external-support helper asks about OPTIMAL tiling, which is the
  * wrong question for a modifier image and would answer for a layout the fd
  * does not have.
+ *
+ * Declared in vk_helpers.h: the client compositor asks the same question before
+ * it commits to a swapchain, so that an unsupportable one is refused where the
+ * application called rather than several allocations later.
  */
-static VkResult
+VkResult
 vk_check_dma_buf_import_support(struct vk_bundle *vk,
                                 VkFormat image_format,
                                 enum xrt_swapchain_usage_bits bits,

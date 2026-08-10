@@ -75,13 +75,12 @@ get_image_memory_handle_type(const struct xrt_swapchain_create_info *info)
 }
 
 /*!
- * DRM_FORMAT_MOD_LINEAR, spelled out so this file needs no libdrm header.
- *
  * The only modifier every driver pair on a heterogeneous machine has been
  * observed to share; see the cross-vendor modifier intersection measured for
- * this work.
+ * this work. Shared with the importing side through vk_helpers.h, since the
+ * allocator and the importer have to name the same one.
  */
-#define VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR 0ULL
+#define VK_IMAGE_ALLOCATOR_DRM_FORMAT_MOD_LINEAR VK_DMA_BUF_MOD_LINEAR
 
 /*!
  * Can this bundle actually allocate the cross-device images @p info asks for?

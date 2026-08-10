@@ -677,6 +677,36 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	 */
 	xinfo.cross_device = c->cross_device;
 
+	if (xinfo.cross_device) {
+		/*
+		 * Ask our own device whether it could import what is about to be
+		 * allocated, before anything is allocated. The compositor's
+		 * device is not the binding constraint here: it is generally the
+		 * more permissive of the two, and it is the import that fails.
+		 *
+		 * The array size is the term that matters in practice. Drivers
+		 * apply far tighter array limits to explicit-modifier images than
+		 * to ordinary ones -- one layer, on at least one driver in wide
+		 * use -- so a multiview swapchain simply cannot cross a device
+		 * boundary there. There is no quiet way out of that: the choice
+		 * of allocation is made once, for the whole swapchain, by the
+		 * device that does not have the problem, and an opaque
+		 * same-device image would be unimportable here for every layer
+		 * count including one. So it is refused, in the call the
+		 * application made, with a reason.
+		 */
+		ret = vk_check_dma_buf_import_support(vk, (VkFormat)xinfo.format, xinfo.bits, VK_DMA_BUF_MOD_LINEAR,
+		                                      xinfo.array_size);
+		if (ret != VK_SUCCESS) {
+			VK_ERROR(vk,
+			         "Cannot create a %ux%u %s swapchain of %u array layer(s) that this device and the "
+			         "compositor's can share; see the preceding message for which property could not be "
+			         "met",
+			         xinfo.width, xinfo.height, vk_format_string((VkFormat)xinfo.format), xinfo.array_size);
+			return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
+		}
+	}
+
 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
 	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
 

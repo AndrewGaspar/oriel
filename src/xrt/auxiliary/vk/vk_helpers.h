@@ -1028,6 +1028,35 @@ vk_create_image_from_native(struct vk_bundle *vk,
                             VkDeviceMemory *out_mem);
 
 /*!
+ * DRM_FORMAT_MOD_LINEAR, spelled out so the Vulkan helpers need no libdrm
+ * header. It is the only modifier a cross-device swapchain is allocated with,
+ * being the sole entry common to every driver pair measured so far.
+ */
+#define VK_DMA_BUF_MOD_LINEAR 0ULL
+
+/*!
+ * Can this device import a dma-buf of @p modifier as an image of this format,
+ * usage and array size?
+ *
+ * The generic external-support helper asks about `VK_IMAGE_TILING_OPTIMAL`,
+ * which is the wrong question for a modifier image: it answers for a layout the
+ * fd does not have, and its array limits are the ordinary ones rather than the
+ * much tighter limits drivers apply to modifier images.
+ *
+ * Answering it before the compositor is asked to allocate anything is what
+ * turns "vkCreateImage returned VK_ERROR_FORMAT_NOT_SUPPORTED" into a sentence
+ * naming the property that could not be met.
+ *
+ * @ingroup aux_vk
+ */
+XRT_CHECK_RESULT VkResult
+vk_check_dma_buf_import_support(struct vk_bundle *vk,
+                                VkFormat image_format,
+                                enum xrt_swapchain_usage_bits bits,
+                                uint64_t modifier,
+                                uint32_t array_size);
+
+/*!
  * Given a DeviceMemory handle created to be exportable, outputs the native buffer type (FD on desktop Linux)
  * equivalent.
  *
