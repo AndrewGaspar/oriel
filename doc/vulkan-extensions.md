@@ -124,6 +124,13 @@ Kept out of the preceding table to limit its width.
     [xrt_gfx_vk_instance_extensions](@ref xrt_gfx_vk_instance_extensions)
   * Device extensions:
     [xrt_gfx_vk_device_extensions](@ref xrt_gfx_vk_device_extensions)
+  * Optional client device extensions, enabled by the runtime itself when
+    `XR_KHR_vulkan_enable2` is used and the physical device supports them, in
+    `optional_device_extensions` in `oxr_vulkan.c`. `VK_EXT_external_memory_dma_buf`
+    and `VK_EXT_image_drm_format_modifier` are there because importing a
+    swapchain image the compositor allocated on a *different* device needs
+    them. They are deliberately absent from the required list above, which
+    applications are told to enable verbatim.
 
 * Server
   * All these are in [comp_compositor.c](@ref comp_compositor.c), with the

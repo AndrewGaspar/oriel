@@ -1075,6 +1075,184 @@ err_image:
 // - vkGetImageMemoryRequirements
 // - maybe vkGetAndroidHardwareBufferPropertiesANDROID
 // - vk_alloc_and_bind_image_memory
+/*!
+ * Can this device import a dma-buf of @p modifier as an image of this format?
+ *
+ * The generic external-support helper asks about OPTIMAL tiling, which is the
+ * wrong question for a modifier image and would answer for a layout the fd
+ * does not have.
+ */
+static VkResult
+vk_check_dma_buf_import_support(struct vk_bundle *vk,
+                                VkFormat image_format,
+                                enum xrt_swapchain_usage_bits bits,
+                                uint64_t modifier,
+                                uint32_t array_size)
+{
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+	/*
+	 * The has_EXT_* flags are only as good as what the bundle was told, and
+	 * vk_init_from_given cannot read back what an application enabled. The
+	 * entry points can: vkGetDeviceProcAddr returns NULL for a function
+	 * whose extension is not enabled, so they are the authority here.
+	 */
+	if (!vk->has_EXT_external_memory_dma_buf || !vk->has_EXT_image_drm_format_modifier ||
+	    vk->vkGetMemoryFdPropertiesKHR == NULL || vk->vkGetImageDrmFormatModifierPropertiesEXT == NULL) {
+		VK_ERROR(vk,
+		         "Importing a cross device swapchain image needs %s and %s enabled on this device; the "
+		         "application did not enable them",
+		         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+		         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+
+	VkImageUsageFlags image_usage = vk_csci_get_image_usage_flags(vk, image_format, bits);
+
+	VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+	    .drmFormatModifier = modifier,
+	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+
+	VkPhysicalDeviceExternalImageFormatInfo external_image_format_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+	    .pNext = &modifier_info,
+	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+	};
+
+	VkPhysicalDeviceImageFormatInfo2 format_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+	    .pNext = &external_image_format_info,
+	    .format = image_format,
+	    .type = VK_IMAGE_TYPE_2D,
+	    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+	    .usage = image_usage,
+	};
+
+	VkExternalImageFormatProperties external_format_properties = {
+	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+	};
+	VkImageFormatProperties2 format_properties = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+	    .pNext = &external_format_properties,
+	};
+
+	VkResult ret =
+	    vk->vkGetPhysicalDeviceImageFormatProperties2(vk->physical_device, &format_info, &format_properties);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "Cannot import %s with modifier 0x%" PRIx64 ": %s", vk_format_string(image_format),
+		         modifier, vk_result_string(ret));
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+
+	if ((external_format_properties.externalMemoryProperties.externalMemoryFeatures &
+	     VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0) {
+		VK_ERROR(vk, "dma-buf of %s with modifier 0x%" PRIx64 " is not importable here",
+		         vk_format_string(image_format), modifier);
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+
+	/*
+	 * Array limits are much tighter for modifier images than for ordinary
+	 * ones -- the NVIDIA proprietary driver allows exactly one layer -- and
+	 * without this the failure surfaces as a bare VK_ERROR_FORMAT_NOT_SUPPORTED
+	 * from vkCreateImage with nothing saying which property was the problem.
+	 */
+	if (array_size > format_properties.imageFormatProperties.maxArrayLayers) {
+		VK_ERROR(vk,
+		         "This device imports at most %u array layer(s) of %s with modifier 0x%" PRIx64
+		         ", the compositor allocated %u. A multiview swapchain cannot be shared across these two "
+		         "devices.",
+		         format_properties.imageFormatProperties.maxArrayLayers, vk_format_string(image_format),
+		         modifier, array_size);
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+
+	return VK_SUCCESS;
+#else
+	(void)vk;
+	(void)image_format;
+	(void)bits;
+	(void)modifier;
+	(void)array_size;
+	return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
+}
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+/*!
+ * Allocate memory for an imported dma-buf image and bind it.
+ *
+ * Differs from @ref vk_alloc_and_bind_image_memory in the two ways a foreign
+ * allocation demands: the set of usable memory types is the intersection of
+ * what the image needs and what the driver says this particular fd can be
+ * imported into (vkGetMemoryFdPropertiesKHR — the query the tree has carried a
+ * TODO for), and DEVICE_LOCAL is a preference rather than a requirement,
+ * because a buffer that lives in another GPU's memory is routinely imported
+ * into a host-visible type on this one.
+ *
+ * The fd is consumed by the driver only when vkAllocateMemory succeeds, so
+ * walking the candidate types is safe.
+ */
+static VkResult
+alloc_and_bind_imported_image_memory(struct vk_bundle *vk,
+                                     VkImage image,
+                                     const VkMemoryRequirements *requirements,
+                                     uint32_t type_bits,
+                                     const void *pNext_for_allocate,
+                                     const char *caller_name,
+                                     VkDeviceMemory *out_mem)
+{
+	// DEVICE_LOCAL first, then anything the fd can be imported into.
+	const VkMemoryPropertyFlags passes[2] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+	VkResult ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+	for (uint32_t pass = 0; pass < ARRAY_SIZE(passes); pass++) {
+		uint32_t remaining = type_bits;
+
+		while (remaining != 0) {
+			uint32_t memory_type_index = UINT32_MAX;
+			if (!vk_get_memory_type(vk, remaining, passes[pass], &memory_type_index)) {
+				break;
+			}
+
+			// Don't consider this one again on the next pass around.
+			remaining &= ~(1u << memory_type_index);
+
+			VkMemoryAllocateInfo alloc_info = {
+			    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+			    .pNext = pNext_for_allocate,
+			    .allocationSize = requirements->size,
+			    .memoryTypeIndex = memory_type_index,
+			};
+
+			VkDeviceMemory device_memory = VK_NULL_HANDLE;
+			ret = vk->vkAllocateMemory(vk->device, &alloc_info, NULL, &device_memory);
+			if (ret != VK_SUCCESS) {
+				VK_DEBUG(vk, "(%s) vkAllocateMemory into memory type %u: %s", caller_name,
+				         memory_type_index, vk_result_string(ret));
+				continue;
+			}
+
+			ret = vk->vkBindImageMemory(vk->device, image, device_memory, 0);
+			if (ret != VK_SUCCESS) {
+				vk->vkFreeMemory(vk->device, device_memory, NULL);
+				VK_ERROR(vk, "(%s) vkBindImageMemory: %s", caller_name, vk_result_string(ret));
+				return ret;
+			}
+
+			*out_mem = device_memory;
+			return VK_SUCCESS;
+		}
+	}
+
+	VK_ERROR(vk, "(%s) no importable memory type worked (bits 0x%08x): %s", caller_name, type_bits,
+	         vk_result_string(ret));
+
+	return ret;
+}
+#endif
+
 XRT_CHECK_RESULT VkResult
 vk_create_image_from_native(struct vk_bundle *vk,
                             const struct xrt_swapchain_create_info *info,
@@ -1114,12 +1292,28 @@ vk_create_image_from_native(struct vk_bundle *vk,
 
 	VkExternalMemoryHandleTypeFlags handle_type = vk_csci_get_image_external_handle_type(vk, image_native);
 
-	bool importable = false;
-	vk_csci_get_image_external_support(vk, image_format, info->bits, handle_type, &importable, NULL);
+	/*
+	 * A non-zero plane count means the exporter created a dma-buf with an
+	 * explicit DRM format modifier, which this side has to describe back to
+	 * its own driver exactly. That is also the only shape of import that is
+	 * legal at all when the fd came from another device.
+	 */
+	const bool import_dma_buf = handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
-	if (!importable) {
-		VK_ERROR(vk, "External memory handle is not importable");
-		return VK_ERROR_INITIALIZATION_FAILED;
+	if (import_dma_buf) {
+		VkResult support_ret = vk_check_dma_buf_import_support(
+		    vk, image_format, info->bits, image_native->drm_format_modifier, info->array_size);
+		if (support_ret != VK_SUCCESS) {
+			return support_ret;
+		}
+	} else {
+		bool importable = false;
+		vk_csci_get_image_external_support(vk, image_format, info->bits, handle_type, &importable, NULL);
+
+		if (!importable) {
+			VK_ERROR(vk, "External memory handle is not importable");
+			return VK_ERROR_INITIALIZATION_FAILED;
+		}
 	}
 
 	VkImageCreateFlags image_create_flags = 0;
@@ -1142,19 +1336,60 @@ vk_create_image_from_native(struct vk_bundle *vk,
 
 #ifdef VK_KHR_image_format_list
 	VkFormat formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT] = {0};
+	uint32_t format_count = info->format_count;
 	for (uint32_t i = 0; i < info->format_count; ++i) {
 		formats[i] = (VkFormat)(info->formats[i]);
 	}
+
+	/*
+	 * VUID-VkImageCreateInfo-tiling-02353: a mutable format modifier image
+	 * has to name at least one view format. Match what the allocator did on
+	 * the other side and seed the list with the image's own format.
+	 */
+	if (import_dma_buf && has_mutable_usage && format_count == 0) {
+		formats[0] = image_format;
+		format_count = 1;
+	}
+
 	VkImageFormatListCreateInfoKHR image_format_list_create_info = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
 	    .pNext = NULL,
-	    .viewFormatCount = info->format_count,
+	    .viewFormatCount = format_count,
 	    .pViewFormats = formats,
 	};
-	const bool has_mutable_format_list =
-	    has_mutable_usage && vk->has_KHR_image_format_list && info->format_count > 0;
+	const bool has_mutable_format_list = has_mutable_usage && vk->has_KHR_image_format_list && format_count > 0;
 	if (has_mutable_format_list) {
 		external_memory_image_create_info.pNext = &image_format_list_create_info;
+	}
+#endif
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+	/*
+	 * The plane layouts have to be handed over as the exporter measured
+	 * them, minus the fields the spec requires to be zero here
+	 * (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267 and
+	 * -depthPitch-02269), and minus arrayPitch for a single layer image
+	 * (-arrayPitch-02268).
+	 */
+	VkSubresourceLayout plane_layouts[XRT_MAX_IMAGE_PLANES] = {0};
+	for (uint32_t i = 0; i < image_native->plane_count && i < XRT_MAX_IMAGE_PLANES; i++) {
+		plane_layouts[i].offset = image_native->planes[i].offset;
+		plane_layouts[i].size = 0;
+		plane_layouts[i].rowPitch = image_native->planes[i].row_pitch;
+		plane_layouts[i].arrayPitch = info->array_size > 1 ? image_native->planes[i].array_pitch : 0;
+		plane_layouts[i].depthPitch = 0;
+	}
+
+	VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_explicit_create_info = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+	    .pNext = external_memory_image_create_info.pNext,
+	    .drmFormatModifier = image_native->drm_format_modifier,
+	    .drmFormatModifierPlaneCount = image_native->plane_count,
+	    .pPlaneLayouts = plane_layouts,
+	};
+
+	if (import_dma_buf) {
+		external_memory_image_create_info.pNext = &modifier_explicit_create_info;
 	}
 #endif
 
@@ -1169,7 +1404,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
 	    .mipLevels = info->mip_count,
 	    .arrayLayers = info->array_size,
 	    .samples = VK_SAMPLE_COUNT_1_BIT,
-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+	    .tiling = import_dma_buf ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
 	    .usage = image_usage,
 	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1189,11 +1424,37 @@ vk_create_image_from_native(struct vk_bundle *vk,
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
 	VkImportMemoryFdInfoKHR import_memory_info = {
 	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
+	    .handleType = (VkExternalMemoryHandleTypeFlagBits)handle_type,
 	    .fd = image_native->handle,
 	};
 
-	// TODO memoryTypeBits from VkMemoryFdPropertiesKHR
+	/*
+	 * Which memory types an fd may be imported into is a property of the fd,
+	 * not of the local image: taking the image's requirements alone is only
+	 * correct when the memory came from this very device.
+	 */
+	uint32_t importable_type_bits = requirements.memoryTypeBits;
+	if (import_dma_buf) {
+		VkMemoryFdPropertiesKHR fd_props = {
+		    .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+		};
+
+		ret = vk->vkGetMemoryFdPropertiesKHR(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+		                                     image_native->handle, &fd_props);
+		if (ret != VK_SUCCESS) {
+			VK_ERROR(vk, "vkGetMemoryFdPropertiesKHR: %s", vk_result_string(ret));
+			vk->vkDestroyImage(vk->device, image, NULL);
+			return ret;
+		}
+
+		importable_type_bits &= fd_props.memoryTypeBits;
+		if (importable_type_bits == 0) {
+			VK_ERROR(vk, "No memory type can hold this dma-buf: image 0x%08x, fd 0x%08x",
+			         requirements.memoryTypeBits, fd_props.memoryTypeBits);
+			vk->vkDestroyImage(vk->device, image, NULL);
+			return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+		}
+	}
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 	VkImportAndroidHardwareBufferInfoANDROID import_memory_info = {
 	    .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
@@ -1251,11 +1512,23 @@ vk_create_image_from_native(struct vk_bundle *vk,
 		VK_ERROR(vk, "size must be greater than 0");
 
 	} else if (requirements.size > image_native->size) {
-		VK_ERROR(vk, "size mismatch, exported %" PRIu64 " but requires %" PRIu64, image_native->size,
-		         requirements.size);
-		if (!debug_get_bool_option_vk_ignore_memory_size_mismatch()) {
-			vk->vkDestroyImage(vk->device, image, NULL);
-			return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		/*
+		 * Two drivers padding a linear image differently is ordinary,
+		 * not an error, and the exporter's size is documented optional
+		 * anyway. What actually has to hold is that the dma-buf is big
+		 * enough, and the importing driver enforces that at bind time.
+		 */
+		if (import_dma_buf) {
+			VK_DEBUG(vk,
+			         "cross device size difference, exporter %" PRIu64 " but this device requires %" PRIu64,
+			         image_native->size, requirements.size);
+		} else {
+			VK_ERROR(vk, "size mismatch, exported %" PRIu64 " but requires %" PRIu64, image_native->size,
+			         requirements.size);
+			if (!debug_get_bool_option_vk_ignore_memory_size_mismatch()) {
+				vk->vkDestroyImage(vk->device, image, NULL);
+				return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			}
 		}
 	} else if (requirements.size < image_native->size) {
 		// it's OK if we have more memory than we need, APIs can round up
@@ -1268,13 +1541,27 @@ vk_create_image_from_native(struct vk_bundle *vk,
 	    .buffer = VK_NULL_HANDLE,
 	};
 
-	ret = vk_alloc_and_bind_image_memory( //
-	    vk,                               // vk_bundle
-	    image,                            // image
-	    &requirements,                    // requirements
-	    &dedicated_memory_info,           // pNext_for_allocate
-	    __func__,                         // caller_name
-	    out_mem);                         // out_mem
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+	if (import_dma_buf) {
+		ret = alloc_and_bind_imported_image_memory( //
+		    vk,                                     // vk_bundle
+		    image,                                  // image
+		    &requirements,                          // requirements
+		    importable_type_bits,                   // type_bits
+		    &dedicated_memory_info,                 // pNext_for_allocate
+		    __func__,                               // caller_name
+		    out_mem);                               // out_mem
+	} else
+#endif
+	{
+		ret = vk_alloc_and_bind_image_memory( //
+		    vk,                               // vk_bundle
+		    image,                            // image
+		    &requirements,                    // requirements
+		    &dedicated_memory_info,           // pNext_for_allocate
+		    __func__,                         // caller_name
+		    out_mem);                         // out_mem
+	}
 
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_CONSUMED_BY_VULKAN_IMPORT)
 	// We have consumed this fd now, make sure it's not freed again.

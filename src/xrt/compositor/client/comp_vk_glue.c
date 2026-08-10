@@ -32,6 +32,17 @@ const char *xrt_gfx_vk_device_extensions = VK_KHR_DEDICATED_ALLOCATION_EXTENSION
 // Platform version of "external_memory"
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
     " " VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME
+/*
+ * Importing a swapchain image allocated on another device also needs
+ * VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier, but
+ * they are deliberately NOT listed here. This string is handed to
+ * applications verbatim as "extensions you must enable", so a name in it
+ * that some driver lacks turns into a failed vkCreateDevice for a client
+ * that never wanted cross device swapchains in the first place. They are
+ * requested as optional for XR_KHR_vulkan_enable2, where the runtime
+ * builds the device itself and can check support first; a client that ends
+ * up without them gets a clear error naming them at swapchain creation.
+ */
 
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
     " " VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME

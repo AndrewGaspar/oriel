@@ -214,6 +214,14 @@ VkExternalMemoryHandleTypeFlags
 vk_csci_get_image_external_handle_type(struct vk_bundle *vk, struct xrt_image_native *xin)
 {
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+	/*
+	 * A native image that came with an explicit DRM format modifier is a
+	 * dma-buf, and has to be imported as one: OPAQUE_FD is only importable
+	 * where deviceUUID and driverUUID match the exporter's.
+	 */
+	if (xin != NULL && xin->plane_count > 0) {
+		return VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	}
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;

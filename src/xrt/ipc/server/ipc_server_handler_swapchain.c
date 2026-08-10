@@ -87,6 +87,7 @@ ipc_handle_swapchain_create(volatile struct ipc_client_state *ics,
                             uint32_t *out_image_count,
                             uint64_t *out_size,
                             bool *out_use_dedicated_allocation,
+                            struct ipc_arg_swapchain_layout *out_layout,
                             uint32_t max_handle_capacity,
                             xrt_graphics_buffer_handle_t *out_handles,
                             uint32_t *out_handle_count)
@@ -131,11 +132,21 @@ ipc_handle_swapchain_create(volatile struct ipc_client_state *ics,
 	for (size_t i = 1; i < xsc->image_count; i++) {
 		assert(xscn->images[0].size == xscn->images[i].size);
 		assert(xscn->images[0].use_dedicated_allocation == xscn->images[i].use_dedicated_allocation);
+		assert(xscn->images[0].plane_count == xscn->images[i].plane_count);
+		assert(xscn->images[0].drm_format_modifier == xscn->images[i].drm_format_modifier);
 	}
 
 	// Assuming all images allocated in the same swapchain have the same allocation requirements.
 	*out_size = xscn->images[0].size;
 	*out_use_dedicated_allocation = xscn->images[0].use_dedicated_allocation;
+
+	// Zero plane count when the images carry no explicit layout, which is the common case.
+	U_ZERO(out_layout);
+	out_layout->drm_format_modifier = xscn->images[0].drm_format_modifier;
+	out_layout->plane_count = xscn->images[0].plane_count;
+	for (uint32_t i = 0; i < xscn->images[0].plane_count && i < XRT_MAX_IMAGE_PLANES; i++) {
+		out_layout->planes[i] = xscn->images[0].planes[i];
+	}
 	*out_id = index;
 	*out_image_count = xsc->image_count;
 

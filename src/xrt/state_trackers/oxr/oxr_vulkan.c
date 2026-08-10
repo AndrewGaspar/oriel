@@ -170,6 +170,11 @@ static const char *optional_device_extensions[] = {
 #ifdef VK_KHR_image_format_list
     VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
 #endif
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+    // Needed to import a swapchain image allocated on another device.
+    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+#endif
 #ifdef VK_KHR_timeline_semaphore
     VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
 #else

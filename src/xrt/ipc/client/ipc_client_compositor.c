@@ -271,6 +271,7 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 	uint32_t image_count;
 	uint64_t size;
 	bool use_dedicated_allocation;
+	struct ipc_arg_swapchain_layout layout = XRT_STRUCT_INIT;
 
 	xret = ipc_call_swapchain_create( //
 	    icc->ipc_c,                   // connection
@@ -279,6 +280,7 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 	    &image_count,                 // out
 	    &size,                        // out
 	    &use_dedicated_allocation,    // out
+	    &layout,                      // out
 	    remote_handles,               // handles
 	    XRT_MAX_SWAPCHAIN_IMAGES);    // handles
 	if (xret == XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED) {
@@ -303,6 +305,13 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 		ics->base.images[i].handle = remote_handles[i];
 		ics->base.images[i].size = size;
 		ics->base.images[i].use_dedicated_allocation = use_dedicated_allocation;
+
+		// Zero plane count leaves the historical, same-device import path in place.
+		ics->base.images[i].drm_format_modifier = layout.drm_format_modifier;
+		ics->base.images[i].plane_count = layout.plane_count;
+		for (uint32_t p = 0; p < layout.plane_count && p < XRT_MAX_IMAGE_PLANES; p++) {
+			ics->base.images[i].planes[p] = layout.planes[p];
+		}
 	}
 
 	*out_xsc = &ics->base.base;

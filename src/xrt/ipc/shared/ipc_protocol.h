@@ -391,6 +391,25 @@ struct ipc_arg_swapchain_from_native
 };
 
 /*!
+ * How the images of a swapchain are laid out in the memory the handles refer
+ * to, when the server allocated them as dma-bufs with an explicit DRM format
+ * modifier for a client on another device.
+ *
+ * One per swapchain, not per image: every image of a swapchain is allocated
+ * from the same create info by the same allocator, exactly as the single size
+ * and dedicated-allocation flag in the same reply already assume.
+ *
+ * A plane_count of zero means the images carry no explicit layout and the
+ * client has to import them the historical, same-device way.
+ */
+struct ipc_arg_swapchain_layout
+{
+	uint64_t drm_format_modifier;
+	uint32_t plane_count;
+	struct xrt_image_plane_layout planes[XRT_MAX_IMAGE_PLANES];
+};
+
+/*!
  * Arguments for xrt_device::get_view_poses with two views.
  */
 struct ipc_info_get_view_poses_2

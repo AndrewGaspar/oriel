@@ -18,7 +18,8 @@
 			{"name": "id", "type": "uint32_t"},
 			{"name": "image_count", "type": "uint32_t"},
 			{"name": "size", "type": "uint64_t"},
-			{"name": "use_dedicated_allocation", "type": "bool"}
+			{"name": "use_dedicated_allocation", "type": "bool"},
+			{"name": "layout", "type": "struct ipc_arg_swapchain_layout"}
 		],
 		"out_handles": {"type": "xrt_graphics_buffer_handle_t"}
 	},
