@@ -952,10 +952,54 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	VK_NAME_COMMAND_POOL(&c->vk, c->pool.pool, "client_vk_compositor command pool");
 
 #ifdef VK_KHR_timeline_semaphore
-	if (vk_can_import_and_export_timeline_semaphore(&c->vk)) {
+	/*
+	 * The per frame client to compositor sync has four fallbacks and this is
+	 * the second of them: a timeline semaphore the compositor creates and
+	 * this client imports through an OPAQUE_FD handle. OPAQUE_FD semaphores
+	 * are specified to be importable only where deviceUUID and driverUUID
+	 * match the exporter's, so on a client that renders on another device
+	 * the import is guaranteed to fail — and failing it is not free. A
+	 * failed cross-vendor OPAQUE_FD semaphore import has been measured to
+	 * leave the importing device unable to allocate images in device local
+	 * memory for the rest of that VkDevice's life, silently relocating every
+	 * later allocation into system memory. So the negotiation is not tried
+	 * and caught: device identity is settled first and the doomed attempt is
+	 * never made.
+	 *
+	 * The next fallback, submit_fence, exports a SYNC_FD fence, which the
+	 * spec places no device restriction on and which genuinely orders work
+	 * between two vendors' GPUs. It is what a cross-device client wants
+	 * anyway, and the compositor's wait is host side regardless.
+	 */
+	if (c->cross_device) {
+		VK_INFO((&c->vk),
+		        "Client renders on another device: skipping the OPAQUE_FD timeline semaphore and using the "
+		        "sync_fd fence path");
+
+		if (!c->vk.external.fence_sync_fd) {
+			VK_WARN((&c->vk),
+			        "This device cannot export sync_fd fences either, per frame sync will fall back to "
+			        "vkQueueWaitIdle");
+		}
+	} else if (vk_can_import_and_export_timeline_semaphore(&c->vk)) {
 		xret = setup_semaphore(c);
-		if (xret != XRT_SUCCESS) {
+		if (xret == XRT_ERROR_IPC_FAILURE) {
+			/*
+			 * The connection to the compositor is gone, which the
+			 * semaphore is only the messenger for. Nothing later
+			 * will work either, so fail here where it is legible.
+			 */
+			VK_ERROR((&c->vk), "Lost the compositor connection while setting up the timeline semaphore");
 			goto err_pool;
+		} else if (xret != XRT_SUCCESS) {
+			/*
+			 * Not fatal. setup_semaphore leaves c->sync.xcsem NULL
+			 * when it fails, so submit_semaphore declines and the
+			 * fence path takes over. Aborting compositor creation
+			 * here instead would turn a degraded sync path into a
+			 * failed session.
+			 */
+			VK_WARN((&c->vk), "Could not set up the timeline semaphore, using the fence path instead");
 		}
 	}
 #endif
