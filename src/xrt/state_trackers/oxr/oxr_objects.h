@@ -732,6 +732,71 @@ oxr_system_get_gl_client_device_uuid(struct oxr_system *sys);
 const xrt_uuid_t *
 oxr_system_get_vk_client_device_uuid(struct oxr_system *sys);
 
+#ifdef XRT_HAVE_VULKAN
+
+/*!
+ * Room for the whole device extension string a cross-device client is answered
+ * with. The list every client gets is a little over three hundred bytes and the
+ * four names below add a hundred and thirty, so this is roughly triple what is
+ * needed; the builder refuses to truncate rather than trusting the margin.
+ */
+#define OXR_VK_DEVICE_EXTENSIONS_STRING_SIZE 1024
+
+/*!
+ * The device extensions a Vulkan client rendering on a GPU other than the
+ * compositor's has to enable, on top of the ones every client needs.
+ *
+ * Its swapchain images are allocated by the compositor's device and imported by
+ * this one, as dma-bufs with an explicit DRM format modifier, and handed back
+ * across a queue family ownership transfer to `VK_QUEUE_FAMILY_FOREIGN_EXT`.
+ * Each of those three verbs is an extension, and none of them is optional for
+ * such a client: without them @ref vk_check_dma_buf_import_support refuses the
+ * swapchain and the session cannot render at all.
+ *
+ * Terminated by NULL. @ref oxr_vk_cross_device_extension_count is the length.
+ */
+extern const char *const oxr_vk_cross_device_extensions[];
+
+//! Number of entries in @ref oxr_vk_cross_device_extensions, excluding the NULL.
+extern const size_t oxr_vk_cross_device_extension_count;
+
+/*!
+ * An upper bound on @ref oxr_vk_cross_device_extension_count, which is not a
+ * compile time constant, so that a caller can size a flag array with it. The
+ * count is asserted against this where it is used.
+ */
+#define OXR_VK_CROSS_DEVICE_EXTENSION_MAX 8
+
+/*!
+ * Write to @p out the space separated extension list @p base, followed by every
+ * entry of @ref oxr_vk_cross_device_extensions that @p supported allows and that
+ * the list does not already name.
+ *
+ * This is the whole of what `xrGetVulkanDeviceExtensionsKHR` answers differently
+ * on a runtime that splits the client's device from the compositor's, and it is
+ * a pure function of its arguments so that the difference can be pinned by a
+ * test rather than by a session.
+ *
+ * @param base       The list every client gets; copied verbatim, and left as the
+ *                   exact prefix of the result, so an unsplit runtime's answer is
+ *                   recoverable from a split one's by truncation.
+ * @param supported  One flag per entry of @ref oxr_vk_cross_device_extensions, or
+ *                   NULL to mean "not known, assume all". Naming an extension the
+ *                   client's device lacks turns into a failed `vkCreateDevice` in
+ *                   an application that has no way to know why, so the caller
+ *                   asks that device first whenever it has a handle to ask with.
+ * @param out        Destination.
+ * @param out_size   Size of @p out.
+ *
+ * @return The number of bytes written including the terminator, or 0 if the
+ *         result did not fit, in which case @p out is left holding an empty
+ *         string.
+ */
+size_t
+oxr_vk_append_cross_device_extensions(const char *base, const bool *supported, char *out, size_t out_size);
+
+#endif // XRT_HAVE_VULKAN
+
 /*!
  * @}
  */
@@ -1236,6 +1301,19 @@ struct oxr_system
 	 */
 	PFN_vkGetInstanceProcAddr vk_get_instance_proc_addr;
 
+	/*!
+	 * How to ask @ref suggested_vulkan_physical_device what it supports: the
+	 * VkInstance it was enumerated from, and the loader entry point that
+	 * enumeration went through. Both are recorded by
+	 * @ref oxr_vk_get_physical_device, on the `XR_KHR_vulkan_enable` path as
+	 * much as the `enable2` one, because a v1 client hands the runtime
+	 * neither and `xrGetVulkanDeviceExtensionsKHR` has no arguments to carry
+	 * them. XR_NULL_HANDLE / NULL until the client has asked which device to
+	 * render on.
+	 */
+	VkInstance suggested_vulkan_physical_device_instance;
+	PFN_vkGetInstanceProcAddr suggested_vulkan_physical_device_gipa;
+
 	struct
 	{
 		// No better place to keep this state.
@@ -1244,6 +1322,19 @@ struct oxr_system
 		bool timeline_semaphore_enabled;
 		bool debug_utils_enabled;
 		bool image_format_list_enabled;
+
+		/*!
+		 * What `xrGetVulkanDeviceExtensionsKHR` answers on a runtime
+		 * that renders clients on a GPU of their own: the list every
+		 * client gets, plus what importing this compositor's swapchain
+		 * images needs. Empty on every other runtime, which is answered
+		 * from the static string and never touches this.
+		 *
+		 * Built once and kept, because the two-call idiom asks the same
+		 * question twice and a length that changed in between would be a
+		 * buffer overrun in the application.
+		 */
+		char cross_device_extensions[OXR_VK_DEVICE_EXTENSIONS_STRING_SIZE];
 	} vk;
 
 #endif

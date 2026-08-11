@@ -9,6 +9,7 @@
  * @ingroup oxr_main
  */
 
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -90,6 +91,10 @@ oxr_vk_get_instance_exts(struct oxr_logger *log,
 	                    xrt_gfx_vk_instance_extensions, XR_SUCCESS);
 }
 
+//! Defined further down, next to the Vulkan helpers it asks the client's GPU with.
+static const char *
+device_extensions_string(struct oxr_logger *log, struct oxr_system *sys);
+
 XrResult
 oxr_vk_get_device_exts(struct oxr_logger *log,
                        struct oxr_system *sys,
@@ -97,10 +102,10 @@ oxr_vk_get_device_exts(struct oxr_logger *log,
                        uint32_t *namesCountOutput,
                        char *namesString)
 {
-	size_t length = strlen(xrt_gfx_vk_device_extensions) + 1;
+	const char *extensions = device_extensions_string(log, sys);
+	size_t length = strlen(extensions) + 1;
 
-	OXR_TWO_CALL_HELPER(log, namesCapacityInput, namesCountOutput, namesString, length,
-	                    xrt_gfx_vk_device_extensions, XR_SUCCESS);
+	OXR_TWO_CALL_HELPER(log, namesCapacityInput, namesCountOutput, namesString, length, extensions, XR_SUCCESS);
 }
 
 XrResult
@@ -120,6 +125,27 @@ oxr_vk_get_requirements(struct oxr_logger *log,
 }
 
 DEBUG_GET_ONCE_LOG_OPTION(compositor_log, "XRT_COMPOSITOR_LOG", U_LOGGING_WARN)
+
+/*!
+ * An off switch for naming the cross-device import extensions in the answer to
+ * xrGetVulkanDeviceExtensionsKHR, restoring exactly what a runtime answered
+ * before they were named there.
+ *
+ * It exists because a client stack can sit behind a translation layer that
+ * cannot carry the names. Under Proton the answer does not reach the
+ * application: it is collected once per game launch by a helper process, cached
+ * in the registry, and enabled verbatim by DXVK -- and winevulkan then refuses
+ * the whole VkDevice for any name outside the set it exposes to Windows code,
+ * which VK_EXT_external_memory_dma_buf and VK_EXT_image_drm_format_modifier are
+ * outside of. The cost of the truthful answer there is not a failed OpenXR
+ * session, it is every Proton title on the machine failing to create a graphics
+ * device, whether it uses this runtime or not.
+ *
+ * The default is the truthful answer, because that is what a client which can
+ * act on it needs and because a session that silently cannot render is worse
+ * than one that says why. Set to 0 where the answer cannot be delivered.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(cross_device_client_extensions, "XRT_CROSS_DEVICE_CLIENT_EXTENSIONS", true)
 
 //! @todo extension lists are duplicated as long strings in comp_vk_glue.c
 static const char *required_vk_instance_extensions[] = {
@@ -188,21 +214,13 @@ static const char *optional_device_extensions[] = {
 #ifdef VK_KHR_image_format_list
     VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
 #endif
-#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
-    // Needed to import a swapchain image allocated on another device.
-    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
-#ifdef VK_EXT_queue_family_foreign
-    /*
-     * Needed to hand such an image back to the compositor properly. The
-     * consumer is a different vendor's driver, so the transfer has to be to
-     * VK_QUEUE_FAMILY_FOREIGN_EXT rather than VK_QUEUE_FAMILY_EXTERNAL:
-     * EXTERNAL lets a driver assume a compatible Vulkan implementation on the
-     * other side, which is exactly the assumption that does not hold here.
-     */
-    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
-#endif
-#endif
+/*
+ * What importing a swapchain image allocated on another device needs used to be
+ * listed here too. It is now @ref oxr_vk_cross_device_extensions, appended
+ * below by the same rule -- enabled where the device supports it -- so that the
+ * device this runtime builds and the answer it gives a client that builds its
+ * own are one list rather than two that can drift apart.
+ */
 #ifdef VK_KHR_timeline_semaphore
     VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
 #else
@@ -383,6 +401,144 @@ vk_get_device_ext_props(struct oxr_logger *log,
 	return XR_SUCCESS;
 }
 
+
+/*
+ *
+ * What a cross device client is told it has to enable.
+ *
+ */
+
+/*!
+ * Fill @p out_supported with which of @ref oxr_vk_cross_device_extensions the
+ * suggested physical device supports.
+ *
+ * @return false when there was nothing to ask. No client has called
+ * xrGetVulkanGraphicsDeviceKHR yet, so the runtime holds no handle to the device
+ * it is about to make demands of; @p out_supported is then all true, because the
+ * demands are real either way. An application that cannot meet them cannot
+ * render on this runtime at all, and being told which name it could not enable
+ * by its own vkCreateDevice beats being told by a swapchain three calls later.
+ */
+static bool
+probe_cross_device_extension_support(struct oxr_logger *log, struct oxr_system *sys, bool *out_supported)
+{
+	assert(oxr_vk_cross_device_extension_count <= OXR_VK_CROSS_DEVICE_EXTENSION_MAX);
+
+	for (size_t i = 0; i < oxr_vk_cross_device_extension_count; i++) {
+		out_supported[i] = true;
+	}
+
+	if (sys->suggested_vulkan_physical_device == VK_NULL_HANDLE ||
+	    sys->suggested_vulkan_physical_device_instance == VK_NULL_HANDLE ||
+	    sys->suggested_vulkan_physical_device_gipa == NULL) {
+		return false;
+	}
+
+	VkExtensionProperties *props = NULL;
+	uint32_t prop_count = 0;
+	XrResult res = vk_get_device_ext_props(log, sys->suggested_vulkan_physical_device_instance,
+	                                       sys->suggested_vulkan_physical_device_gipa,
+	                                       sys->suggested_vulkan_physical_device, &props, &prop_count);
+	if (res != XR_SUCCESS) {
+		return false;
+	}
+
+	for (size_t i = 0; i < oxr_vk_cross_device_extension_count; i++) {
+		out_supported[i] = vk_check_extension(props, prop_count, oxr_vk_cross_device_extensions[i]);
+	}
+
+	free(props);
+
+	return true;
+}
+
+/*!
+ * What `xrGetVulkanDeviceExtensionsKHR` answers with.
+ *
+ * On every runtime that renders its clients on the compositor's own device this
+ * is the static list and nothing else -- byte for byte what stock Monado
+ * answers, for every client. The list is handed to applications verbatim as
+ * "extensions you must enable", so a name in it that some driver lacks is a
+ * failed vkCreateDevice in a client that never wanted any of this, which is why
+ * the dma-buf import extensions were kept out of it when this series began.
+ *
+ * Where the runtime does point clients at a GPU of their own, that reasoning
+ * inverts. Such a client has to import the compositor's swapchain images as
+ * dma-bufs; without the extensions that import needs, xrCreateSwapchain fails
+ * and there is no session. They are genuinely required of it, so they are
+ * genuinely part of the answer -- and only of the answer given on that runtime,
+ * to which the "client that never wanted this" does not exist.
+ */
+static const char *
+device_extensions_string(struct oxr_logger *log, struct oxr_system *sys)
+{
+	if (sys == NULL || sys->xsysc == NULL || !oxr_system_info_splits_client_device(&sys->xsysc->info)) {
+		return xrt_gfx_vk_device_extensions;
+	}
+
+	if (!debug_get_bool_option_cross_device_client_extensions()) {
+		oxr_warn(log,
+		         "This runtime renders clients on a GPU of their own, but "
+		         "XRT_CROSS_DEVICE_CLIENT_EXTENSIONS=0 is answering as though it did not. A client that "
+		         "builds its own VkDevice from this list will be refused at xrCreateSwapchain unless "
+		         "something else enables %s and %s on it.",
+		         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+		         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+		return xrt_gfx_vk_device_extensions;
+	}
+
+	// Answered once; see the field's comment for why it must not be rebuilt.
+	if (sys->vk.cross_device_extensions[0] != '\0') {
+		return sys->vk.cross_device_extensions;
+	}
+
+	bool supported[OXR_VK_CROSS_DEVICE_EXTENSION_MAX] = {0};
+	const bool verified = probe_cross_device_extension_support(log, sys, supported);
+
+	size_t written = oxr_vk_append_cross_device_extensions(xrt_gfx_vk_device_extensions,    //
+	                                                       verified ? supported : NULL,     //
+	                                                       sys->vk.cross_device_extensions, //
+	                                                       ARRAY_SIZE(sys->vk.cross_device_extensions));
+	if (written == 0) {
+		oxr_warn(log,
+		         "The device extension list a cross device client needs does not fit in %zu bytes. "
+		         "Answering with the list every client gets, which will fail at xrCreateSwapchain.",
+		         ARRAY_SIZE(sys->vk.cross_device_extensions));
+		return xrt_gfx_vk_device_extensions;
+	}
+
+	// Logging
+	{
+		struct oxr_sink_logger slog = {0};
+
+		oxr_slog(&slog,
+		         "Asked which device extensions a Vulkan application must enable, and this runtime renders "
+		         "clients on a GPU of their own. Importing this compositor's swapchain images there is a "
+		         "dma-buf import with an explicit DRM format modifier, released back across a queue family "
+		         "ownership transfer to VK_QUEUE_FAMILY_FOREIGN_EXT, so what those need is part of the "
+		         "answer. Names the list already carries are not repeated.");
+
+		for (size_t i = 0; i < oxr_vk_cross_device_extension_count; i++) {
+			oxr_slog(&slog, "\n\t%s: %s", oxr_vk_cross_device_extensions[i],
+			         supported[i] ? "required" : "NOT required, the suggested GPU does not support it");
+		}
+
+		if (!verified) {
+			oxr_slog(&slog,
+			         "\n\tNo client has asked which GPU to render on yet, so the suggested GPU could "
+			         "not be asked what it supports and every name is listed. An application that "
+			         "cannot enable one will be told which by its own vkCreateDevice.");
+		}
+
+		oxr_slog(&slog, "\n\tanswering with: %s", sys->vk.cross_device_extensions);
+
+		oxr_log_slog(log, &slog);
+	}
+
+	return sys->vk.cross_device_extensions;
+}
+
+
 static XrResult
 vk_get_device_features(struct oxr_logger *log,
                        VkInstance vulkanInstance,
@@ -479,6 +635,49 @@ oxr_vk_create_vulkan_device(struct oxr_logger *log,
 
 		if (strcmp(optional_device_extensions[i], VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) {
 			image_format_list_enabled = true;
+		}
+	}
+
+	/*
+	 * The same extensions xrGetVulkanDeviceExtensionsKHR names for a client
+	 * that builds its own device, enabled by the same rule on the one this
+	 * call builds -- where the device supports it, and never otherwise,
+	 * because an unconditional addition to a required list is a failed
+	 * vkCreateDevice for a client that wanted none of this.
+	 *
+	 * Not gated on the runtime actually splitting the two devices, which is
+	 * how it has behaved since the extensions were first requested here: the
+	 * runtime owns this device, enabling something supported costs nothing,
+	 * and a client that ends up cross device without having asked is then
+	 * still able to render.
+	 */
+	if (oxr_vk_suggests_cross_device_client(sys)) {
+		struct oxr_sink_logger slog = {0};
+
+		oxr_slog(&slog,
+		         "This runtime renders clients on a GPU of their own, so the device being built here has "
+		         "to import the compositor's swapchain images as dma-bufs:");
+
+		for (size_t i = 0; i < oxr_vk_cross_device_extension_count; i++) {
+			const char *ext = oxr_vk_cross_device_extensions[i];
+			const bool supported = vk_check_extension(props, prop_count, ext);
+
+			if (supported) {
+				u_extension_list_builder_append_unique(device_extension_builder, ext);
+			}
+
+			oxr_slog(&slog, "\n\t%s: %s", ext,
+			         supported ? "enabled" : "NOT enabled, this GPU does not support it");
+		}
+
+		oxr_log_slog(log, &slog);
+	} else {
+		for (size_t i = 0; i < oxr_vk_cross_device_extension_count; i++) {
+			const char *ext = oxr_vk_cross_device_extensions[i];
+
+			if (vk_check_extension(props, prop_count, ext)) {
+				u_extension_list_builder_append_unique(device_extension_builder, ext);
+			}
 		}
 	}
 
@@ -767,6 +966,18 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
 		sys->vulkan_enable2_instance = vulkanInstance;
 	}
 	sys->suggested_vulkan_physical_device = *vkPhysicalDevice;
+
+	/*
+	 * Keep the way back to that device. xrGetVulkanDeviceExtensionsKHR takes
+	 * no Vulkan arguments at all, so this call is the runtime's only chance
+	 * to be handed something it can ask the suggested device a question
+	 * with -- and on a cross device runtime the answer to that one has to
+	 * name what importing the compositor's swapchain images needs, which is
+	 * worth checking the device can do before demanding it.
+	 */
+	sys->suggested_vulkan_physical_device_instance = vulkanInstance;
+	sys->suggested_vulkan_physical_device_gipa = vulkanGetInstanceProcAddr;
+
 	if (log_level <= U_LOGGING_DEBUG) {
 		oxr_log(log, "Suggesting vulkan physical device %p", (void *)*vkPhysicalDevice);
 	}

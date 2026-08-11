@@ -315,6 +315,121 @@ oxr_system_get_vk_client_device_uuid(struct oxr_system *sys)
 	return oxr_select_vk_client_device_uuid(&sys->xsysc->info);
 }
 
+#ifdef XRT_HAVE_VULKAN
+
+const char *const oxr_vk_cross_device_extensions[] = {
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+    /*
+     * The fd the compositor exports its swapchain images on, and the only one
+     * of the four the list every client gets already names on this platform.
+     * Present here anyway, because what a cross-device client needs should be
+     * readable in one place rather than inferred from two, and because the
+     * append is a no-op when the name is already there.
+     */
+    VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+
+    /*
+     * What that fd actually is, and what layout it is in. A cross-device image
+     * is a dma-buf with an explicit DRM format modifier -- not the opaque fd a
+     * same-device import uses, whose layout only the exporting driver knows.
+     */
+    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+
+    /*
+     * How the image goes back. Releasing it transfers queue family ownership to
+     * VK_QUEUE_FAMILY_FOREIGN_EXT, which is the transfer that obliges this
+     * driver to leave the memory in the state the modifier advertises; using
+     * that constant at all requires the extension to be enabled.
+     */
+    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+#endif
+
+    /*
+     * Empty off a platform whose graphics buffers are file descriptors. A
+     * swapchain image shared between two devices is a dma-buf here and nothing
+     * anywhere else, so there is no such client to answer, and the list a
+     * client is handed stays exactly what it was.
+     */
+    NULL,
+};
+
+const size_t oxr_vk_cross_device_extension_count = ARRAY_SIZE(oxr_vk_cross_device_extensions) - 1;
+
+/*!
+ * Does @p list, a space separated extension list, name @p ext as a whole word?
+ *
+ * A substring search would answer yes for `VK_KHR_external_memory` in a list
+ * naming only `VK_KHR_external_memory_fd`, and the difference between those two
+ * matters here.
+ */
+static bool
+list_names_extension(const char *list, const char *ext)
+{
+	const size_t ext_len = strlen(ext);
+
+	for (const char *at = strstr(list, ext); at != NULL; at = strstr(at + 1, ext)) {
+		const bool starts = (at == list) || (at[-1] == ' ');
+		const bool ends = (at[ext_len] == '\0') || (at[ext_len] == ' ');
+
+		if (starts && ends) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+size_t
+oxr_vk_append_cross_device_extensions(const char *base, const bool *supported, char *out, size_t out_size)
+{
+	assert(base != NULL);
+	assert(out != NULL);
+
+	if (out_size == 0) {
+		return 0;
+	}
+
+	out[0] = '\0';
+
+	size_t used = strlen(base);
+	if (used + 1 > out_size) {
+		return 0;
+	}
+	memcpy(out, base, used + 1);
+
+	for (size_t i = 0; i < oxr_vk_cross_device_extension_count; i++) {
+		const char *ext = oxr_vk_cross_device_extensions[i];
+
+		if (supported != NULL && !supported[i]) {
+			continue;
+		}
+
+		// Also dedupes the list against itself, not just against @p base.
+		if (list_names_extension(out, ext)) {
+			continue;
+		}
+
+		const size_t ext_len = strlen(ext);
+		const size_t separator = (used == 0) ? 0 : 1;
+
+		if (used + separator + ext_len + 1 > out_size) {
+			out[0] = '\0';
+			return 0;
+		}
+
+		if (separator != 0) {
+			out[used] = ' ';
+		}
+		memcpy(out + used + separator, ext, ext_len + 1);
+		used += separator + ext_len;
+	}
+
+	return used + 1;
+}
+
+#endif // XRT_HAVE_VULKAN
+
 XrResult
 oxr_system_fill_in(
     struct oxr_logger *log, struct oxr_instance *inst, XrSystemId systemId, uint32_t view_count, struct oxr_system *sys)
