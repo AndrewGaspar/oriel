@@ -52,14 +52,6 @@ snprint_luid(char *str, size_t size, xrt_luid_t *luid)
 	}
 }
 
-static bool
-is_uuid_set(const xrt_uuid_t *uuid)
-{
-	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
-
-	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
-}
-
 bool
 oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
 {
@@ -67,19 +59,15 @@ oxr_vk_suggests_cross_device_client(struct oxr_system *sys)
 		return false;
 	}
 
-	const struct xrt_system_compositor_info *info = &sys->xsysc->info;
-
 	/*
-	 * Both have to be reported for the question to have an answer. A
-	 * compositor that fills in neither, or only one, is not telling us that
-	 * the client belongs elsewhere -- it is telling us nothing, and the
-	 * historical single device behaviour is what it expects.
+	 * The same predicate the device selection above is written against, so
+	 * there is exactly one answer to "are these two apart" in the state
+	 * tracker. Both UUIDs have to be reported for the question to have an
+	 * answer at all: a compositor that fills in neither, or only one, is not
+	 * telling us that the client belongs elsewhere -- it is telling us
+	 * nothing, and the historical single device behaviour is what it expects.
 	 */
-	if (!is_uuid_set(&info->compositor_vk_deviceUUID) || !is_uuid_set(&info->client_vk_deviceUUID)) {
-		return false;
-	}
-
-	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
+	return oxr_system_info_splits_client_device(&sys->xsysc->info);
 }
 
 
@@ -649,8 +637,35 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
 		                 "Call to vkEnumeratePhysicalDevices returned zero VkPhysicalDevices");
 	}
 
+	/*
+	 * The question this entry point asks is "which device should a Vulkan
+	 * application render on", so it is answered with the suggestion, and
+	 * never with anything derived from what else the instance enabled. See
+	 * the device selection group in oxr_objects.h for why the enabled
+	 * extension set cannot tell us what a client is going to bind.
+	 */
+	const xrt_uuid_t *suggested_uuid = oxr_system_get_vk_client_device_uuid(sys);
+
 	char suggested_uuid_str[UUID_STR_SIZE] = {0};
-	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), &sys->xsysc->info.client_vk_deviceUUID);
+	snprint_uuid(suggested_uuid_str, ARRAY_SIZE(suggested_uuid_str), suggested_uuid);
+
+	/*
+	 * Where the two are apart, say so and name both. A caller that wanted
+	 * the other one -- a desktop compositor checking which GPU the runtime
+	 * composites on, say -- is asking the wrong entry point and this is the
+	 * line that tells it so; xrGetSystemEGLDeviceMND is the one that answers
+	 * with the compositor's device.
+	 */
+	if (oxr_system_info_splits_client_device(&sys->xsysc->info)) {
+		char compositor_uuid_str[UUID_STR_SIZE] = {0};
+		snprint_uuid(compositor_uuid_str, ARRAY_SIZE(compositor_uuid_str),
+		             &sys->xsysc->info.compositor_vk_deviceUUID);
+		oxr_log(log,
+		        "Asked which GPU a Vulkan application should render on, and this runtime renders "
+		        "clients on a GPU of their own.\n\tanswered (suggested to Vulkan clients): "
+		        "%s\n\tthe compositor's own GPU, as xrGetSystemEGLDeviceMND would answer: %s",
+		        suggested_uuid_str, compositor_uuid_str);
+	}
 
 	/*
 	 * Every device this instance can see, accumulated so that not finding
@@ -700,7 +715,7 @@ oxr_vk_get_physical_device(struct oxr_logger *log,
 			}
 		}
 
-		if (memcmp(pdidp.deviceUUID, sys->xsysc->info.client_vk_deviceUUID.data, XRT_UUID_SIZE) == 0) {
+		if (memcmp(pdidp.deviceUUID, suggested_uuid->data, XRT_UUID_SIZE) == 0) {
 			gpu_index = i;
 			if (log_level <= U_LOGGING_DEBUG) {
 				oxr_log(log, "Using GPU #%d with uuid %s suggested by runtime", gpu_index, buffer);

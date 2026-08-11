@@ -84,8 +84,28 @@ oxr_egl_get_device(struct oxr_logger *log,
 		                 "eglQueryDevicesEXT failed or returned 0 devices");
 	}
 
-	// Match by device UUID.
-	const xrt_uuid_t *target_uuid = &sys->xsysc->info.client_vk_deviceUUID;
+	/*
+	 * Match by device UUID -- the compositor's, never the GPU the runtime
+	 * suggests to Vulkan applications, even where a configuration has moved
+	 * those apart. An EGL device is asked for in order to build a context to
+	 * bind with, and an EGL binding renders through the GL client
+	 * compositor, which imports the compositor's swapchain images by an
+	 * opaque fd. That import is only valid on the device that exported them.
+	 */
+	const xrt_uuid_t *target_uuid = oxr_system_get_gl_client_device_uuid(sys);
+
+	/*
+	 * Worth a line where the two are apart, because this is then the only
+	 * query that names the compositor's own device -- and a caller checking
+	 * which GPU the runtime composites on is relying on exactly that.
+	 */
+	if (oxr_system_info_splits_client_device(&sys->xsysc->info)) {
+		oxr_log(log,
+		        "Asked which EGL device to build a context on, and this runtime renders clients on "
+		        "a GPU of their own. Answering with the compositor's, since that is the only device "
+		        "an opaque fd from it can be imported on; xrGetVulkanGraphicsDeviceKHR is the query "
+		        "that answers with the other one.");
+	}
 
 	for (EGLint i = 0; i < num_devices; i++) {
 		uint8_t uuid[XRT_UUID_SIZE] = {0};

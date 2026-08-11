@@ -662,6 +662,80 @@ oxr_system_get_by_id(struct oxr_logger *log,
                      XrSystemId systemId,
                      struct oxr_system **system);
 
+/*!
+ * @name Which device to point a client at
+ *
+ * @ref xrt_system_compositor_info carries two device UUIDs -- the one the
+ * compositor renders on, and the one suggested to Vulkan applications -- and a
+ * configuration is allowed to move them apart. Two entry points then have to
+ * name a device, and they are asking about different things, so each answers
+ * from the field that is about it:
+ *
+ * - `xrGetVulkanGraphicsDevice(2)KHR` asks which device a *Vulkan application*
+ *   should build its VkDevice on, and is answered with the suggestion.
+ * - `xrGetSystemEGLDeviceMND` asks which EGL device a *GL, GLES or EGL client*
+ *   should build its context on, and is answered with the compositor's. Such a
+ *   client renders through the GL client compositor, which wraps the native
+ *   compositor and imports its swapchain images by an opaque fd -- importable
+ *   on the device that exported them and on no other -- so the compositor's is
+ *   the only device it can be pointed at.
+ *
+ * Neither consults the instance's enabled extension set. That was tried, and it
+ * cannot work: the set does not say what a client will bind. A desktop
+ * compositor that binds EGL enables `XR_KHR_vulkan_enable2` as well, only to ask
+ * which GPU the runtime uses; a translation layer that binds Vulkan enables
+ * `XR_KHR_opengl_enable` as well, because it cannot know the game's graphics API
+ * until the first frame is submitted. The two are indistinguishable from
+ * outside, and guessing gets one of them wrong -- which is exactly the bug that
+ * replaced the guess with this.
+ *
+ * @{
+ */
+
+/*!
+ * The device UUID to answer an EGL or OpenGL client's "which device" question
+ * with: the compositor's, falling back to the Vulkan suggestion when the
+ * compositor reports no device of its own.
+ */
+const xrt_uuid_t *
+oxr_select_gl_client_device_uuid(const struct xrt_system_compositor_info *info);
+
+/*!
+ * The device UUID to answer a Vulkan client's "which device" question with:
+ * always the suggestion, byte for byte what stock Monado answers. xrizer
+ * asserts that this equals the device its own translation layer picked, and a
+ * client that renders on a device it was not pointed at is the one thing this
+ * whole series exists to make legal -- but only where it is the configuration's
+ * intent, never as a surprise.
+ */
+const xrt_uuid_t *
+oxr_select_vk_client_device_uuid(const struct xrt_system_compositor_info *info);
+
+/*!
+ * Does this runtime point Vulkan clients at a different device than the one the
+ * compositor renders on? True only when both are reported and they differ, so
+ * that an ordinary single-device runtime -- and a compositor that publishes
+ * nothing -- answer false.
+ */
+bool
+oxr_system_info_splits_client_device(const struct xrt_system_compositor_info *info);
+
+/*!
+ * @ref oxr_select_gl_client_device_uuid for @p sys.
+ */
+const xrt_uuid_t *
+oxr_system_get_gl_client_device_uuid(struct oxr_system *sys);
+
+/*!
+ * @ref oxr_select_vk_client_device_uuid for @p sys.
+ */
+const xrt_uuid_t *
+oxr_system_get_vk_client_device_uuid(struct oxr_system *sys);
+
+/*!
+ * @}
+ */
+
 XrResult
 oxr_system_get_properties(struct oxr_logger *log, struct oxr_system *sys, XrSystemProperties *properties);
 

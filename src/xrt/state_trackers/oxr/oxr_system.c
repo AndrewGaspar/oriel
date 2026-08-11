@@ -253,6 +253,68 @@ oxr_system_get_by_id(struct oxr_logger *log, struct oxr_instance *inst, XrSystem
 	return XR_SUCCESS;
 }
 
+
+/*
+ *
+ * Which device to point a client at.
+ *
+ */
+
+static bool
+is_uuid_set(const xrt_uuid_t *uuid)
+{
+	const xrt_uuid_t zero_uuid = XRT_STRUCT_INIT;
+
+	return memcmp(uuid->data, zero_uuid.data, XRT_UUID_SIZE) != 0;
+}
+
+const xrt_uuid_t *
+oxr_select_gl_client_device_uuid(const struct xrt_system_compositor_info *info)
+{
+	/*
+	 * A compositor that reports no device of its own is not describing a
+	 * topology, it is describing nothing, and the historical single answer
+	 * is the only one it can be asked for.
+	 */
+	if (!is_uuid_set(&info->compositor_vk_deviceUUID)) {
+		return &info->client_vk_deviceUUID;
+	}
+
+	return &info->compositor_vk_deviceUUID;
+}
+
+const xrt_uuid_t *
+oxr_select_vk_client_device_uuid(const struct xrt_system_compositor_info *info)
+{
+	return &info->client_vk_deviceUUID;
+}
+
+bool
+oxr_system_info_splits_client_device(const struct xrt_system_compositor_info *info)
+{
+	if (!is_uuid_set(&info->compositor_vk_deviceUUID) || !is_uuid_set(&info->client_vk_deviceUUID)) {
+		return false;
+	}
+
+	return memcmp(info->compositor_vk_deviceUUID.data, info->client_vk_deviceUUID.data, XRT_UUID_SIZE) != 0;
+}
+
+const xrt_uuid_t *
+oxr_system_get_gl_client_device_uuid(struct oxr_system *sys)
+{
+	assert(sys != NULL && sys->xsysc != NULL);
+
+	return oxr_select_gl_client_device_uuid(&sys->xsysc->info);
+}
+
+const xrt_uuid_t *
+oxr_system_get_vk_client_device_uuid(struct oxr_system *sys)
+{
+	assert(sys != NULL && sys->xsysc != NULL);
+
+	return oxr_select_vk_client_device_uuid(&sys->xsysc->info);
+}
+
 XrResult
 oxr_system_fill_in(
     struct oxr_logger *log, struct oxr_instance *inst, XrSystemId systemId, uint32_t view_count, struct oxr_system *sys)
