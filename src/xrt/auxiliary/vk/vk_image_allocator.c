@@ -213,7 +213,10 @@ static void
 destroy_image(struct vk_bundle *vk, struct vk_image *image);
 
 static VkResult
-create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, struct vk_image *out_image)
+create_image(struct vk_bundle *vk,
+             const struct xrt_swapchain_create_info *info,
+             bool exportable,
+             struct vk_image *out_image)
 {
 	U_ZERO(out_image);
 
@@ -310,7 +313,9 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	    .handleTypes = memory_handle_type,
 	    .pNext = next_chain,
 	};
-	CHAIN(external_memory_image_create_info);
+	if (exportable) {
+		CHAIN(external_memory_image_create_info);
+	}
 
 	// Format list helper needed for the below.
 	struct format_list_helper flh = XRT_STRUCT_INIT;
@@ -511,7 +516,9 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	    .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR,
 	    .handleTypes = memory_handle_type,
 	};
-	CHAIN(export_alloc_info);
+	if (exportable) {
+		CHAIN(export_alloc_info);
+	}
 
 	ret = vk_alloc_and_bind_image_memory(   //
 	    vk,                                 // vk_bundle
@@ -580,7 +587,7 @@ vk_ic_allocate(struct vk_bundle *vk,
 
 	size_t i = 0;
 	for (; i < image_count; i++) {
-		ret = create_image(vk, xscci, &out_vkic->images[i]);
+		ret = create_image(vk, xscci, true, &out_vkic->images[i]);
 		VK_CHK_ONLY_PRINT(ret, "create_image");
 		if (ret != VK_SUCCESS) {
 			break;
@@ -607,6 +614,39 @@ vk_ic_allocate(struct vk_bundle *vk,
 
 	U_ZERO(out_vkic);
 
+	return ret;
+}
+
+VkResult
+vk_ic_allocate_local(struct vk_bundle *vk,
+                     const struct xrt_swapchain_create_info *xscci,
+                     uint32_t image_count,
+                     struct vk_image_collection *out_vkic)
+{
+	VkResult ret = VK_SUCCESS;
+	if (image_count > ARRAY_SIZE(out_vkic->images)) {
+		U_LOG_E("Too many images for local vk_image_collection");
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
+
+	size_t i = 0;
+	for (; i < image_count; i++) {
+		ret = create_image(vk, xscci, false, &out_vkic->images[i]);
+		if (ret != VK_SUCCESS) {
+			break;
+		}
+	}
+
+	out_vkic->image_count = image_count;
+	out_vkic->info = *xscci;
+	if (ret == VK_SUCCESS) {
+		return ret;
+	}
+
+	while (i > 0) {
+		destroy_image(vk, &out_vkic->images[--i]);
+	}
+	U_ZERO(out_vkic);
 	return ret;
 }
 

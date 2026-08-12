@@ -64,6 +64,17 @@ struct client_vk_swapchain
 	VkCommandBuffer release[XRT_MAX_SWAPCHAIN_IMAGES];
 };
 
+enum xrt_swapchain_usage_bits
+client_vk_local_depth_required_usage(void);
+
+bool
+client_vk_is_local_depth_format_supported(struct vk_bundle *vk);
+
+void
+client_vk_prepare_local_depth_create_info(const struct xrt_swapchain_create_info *info,
+                                          const struct xrt_swapchain_create_properties *xsccp,
+                                          struct xrt_swapchain_create_info *out_info);
+
 /*!
  * @class client_vk_compositor
  *

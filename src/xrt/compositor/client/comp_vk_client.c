@@ -671,6 +671,29 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 #define CLIENT_LOCAL_DEPTH_FORMAT VK_FORMAT_D32_SFLOAT_S8_UINT
 #define CLIENT_LOCAL_DEPTH_BACKING_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 
+enum xrt_swapchain_usage_bits
+client_vk_local_depth_required_usage(void)
+{
+	return XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC |
+	       XRT_SWAPCHAIN_USAGE_TRANSFER_DST | XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT;
+}
+
+bool
+client_vk_is_local_depth_format_supported(struct vk_bundle *vk)
+{
+	return vk_csci_is_local_image_format_supported(vk, CLIENT_LOCAL_DEPTH_FORMAT, 0,
+	                                               client_vk_local_depth_required_usage());
+}
+
+void
+client_vk_prepare_local_depth_create_info(const struct xrt_swapchain_create_info *info,
+                                          const struct xrt_swapchain_create_properties *xsccp,
+                                          struct xrt_swapchain_create_info *out_info)
+{
+	*out_info = *info;
+	out_info->bits |= xsccp->extra_bits | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC | XRT_SWAPCHAIN_USAGE_TRANSFER_DST;
+}
+
 static bool
 is_client_local_depth(const struct client_vk_compositor *c, const struct xrt_swapchain_create_info *info)
 {
@@ -709,9 +732,8 @@ native_compositor_has_format(const struct client_vk_compositor *c, VkFormat form
 static bool
 client_local_depth_supported(struct client_vk_compositor *c)
 {
-	const enum xrt_swapchain_usage_bits bits = XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED;
 	return c->cross_device && native_compositor_has_format(c, CLIENT_LOCAL_DEPTH_BACKING_FORMAT) &&
-	       vk_csci_is_format_supported(&c->vk, CLIENT_LOCAL_DEPTH_FORMAT, 0, bits);
+	       client_vk_is_local_depth_format_supported(&c->vk);
 }
 
 static xrt_result_t
@@ -751,8 +773,18 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	}
 
 	// Update the create info.
-	struct xrt_swapchain_create_info xinfo = *info;
-	xinfo.bits |= xsccp.extra_bits;
+	struct xrt_swapchain_create_info xinfo;
+	if (client_local_depth) {
+		/*
+		 * DXVK's Vulkan-image D3D11 wrapper exposes transfers as an
+		 * implementation capability even when OpenXR did not request them.
+		 * Allocate the borrowed image with the same usage superset DXVK records.
+		 */
+		client_vk_prepare_local_depth_create_info(info, &xsccp, &xinfo);
+	} else {
+		xinfo = *info;
+		xinfo.bits |= xsccp.extra_bits;
+	}
 
 	/*
 	 * Tell the allocator, which lives on the compositor's device, that
@@ -820,7 +852,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	if (client_local_depth) {
 		struct vk_image_collection local_images = XRT_STRUCT_INIT;
 		xinfo.cross_device = false;
-		ret = vk_ic_allocate(vk, &xinfo, xsc->image_count, &local_images);
+		ret = vk_ic_allocate_local(vk, &xinfo, xsc->image_count, &local_images);
 		if (ret != VK_SUCCESS) {
 			VK_ERROR(vk, "Failed to allocate the client-local %ux%u %s depth swapchain: %s", xinfo.width,
 			         xinfo.height, vk_format_string((VkFormat)xinfo.format), vk_result_string(ret));

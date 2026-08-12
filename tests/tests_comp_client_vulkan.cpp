@@ -241,6 +241,31 @@ struct client_local_depth_test_state
 	float submitted_chroma_curve{};
 };
 
+TEST_CASE("client-local D32S8 create contract", "[comp_client]")
+{
+	const auto required = client_vk_local_depth_required_usage();
+	CHECK((required & XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL) != 0);
+	CHECK((required & XRT_SWAPCHAIN_USAGE_SAMPLED) != 0);
+	CHECK((required & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) != 0);
+	CHECK((required & XRT_SWAPCHAIN_USAGE_TRANSFER_DST) != 0);
+	CHECK((required & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) != 0);
+
+	xrt_swapchain_create_info input{};
+	input.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+	input.bits = (xrt_swapchain_usage_bits)(XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED |
+	                                        XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT);
+	xrt_swapchain_create_properties properties{};
+	properties.extra_bits = XRT_SWAPCHAIN_USAGE_INPUT_ATTACHMENT;
+	xrt_swapchain_create_info output{};
+	client_vk_prepare_local_depth_create_info(&input, &properties, &output);
+
+	CHECK(output.format == input.format);
+	CHECK((output.bits & input.bits) == input.bits);
+	CHECK((output.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) != 0);
+	CHECK((output.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_DST) != 0);
+	CHECK((output.bits & properties.extra_bits) == properties.extra_bits);
+}
+
 TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
 {
 	unique_string_list required_instance_ext_list{
@@ -265,6 +290,11 @@ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
 	vk_bundle *vk = &vk_bundle_storage;
 	comp_vulkan_results results{};
 	REQUIRE(comp_vulkan_init_bundle(vk, &args, &results));
+	CHECK_FALSE(vk_csci_is_format_supported(vk, VK_FORMAT_R8G8B8A8_UNORM, (xrt_swapchain_create_flags)0,
+	                                        (xrt_swapchain_usage_bits)0));
+	CHECK_FALSE(vk_csci_is_local_image_format_supported(vk, VK_FORMAT_R8G8B8A8_UNORM, (xrt_swapchain_create_flags)0,
+	                                                    (xrt_swapchain_usage_bits)0));
+	CHECK(client_vk_is_local_depth_format_supported(vk));
 
 	VkPhysicalDeviceIDProperties id_props{};
 	id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;

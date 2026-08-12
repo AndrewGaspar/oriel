@@ -69,6 +69,16 @@ vk_ic_allocate(struct vk_bundle *vk,
                struct vk_image_collection *out_vkic);
 
 /*!
+ * Allocates ordinary device-local images without external-memory create or
+ * export metadata.
+ */
+VkResult
+vk_ic_allocate_local(struct vk_bundle *vk,
+                     const struct xrt_swapchain_create_info *xscci,
+                     uint32_t image_count,
+                     struct vk_image_collection *out_vkic);
+
+/*!
  * Imports and set images from the given FDs.
  */
 VkResult

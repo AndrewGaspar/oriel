@@ -1491,6 +1491,17 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
                             enum xrt_swapchain_create_flags create,
                             enum xrt_swapchain_usage_bits xbits);
 
+/*!
+ * Verify whether an ordinary device-local optimal image supports a format,
+ * create flags, and usage tuple. Unlike vk_csci_is_format_supported, this does
+ * not require external-memory import or export support.
+ */
+bool
+vk_csci_is_local_image_format_supported(struct vk_bundle *vk,
+                                        VkFormat format,
+                                        enum xrt_swapchain_create_flags create,
+                                        enum xrt_swapchain_usage_bits xbits);
+
 /*
  *
  * Sync objects, in the vk_sync_objects.c file.

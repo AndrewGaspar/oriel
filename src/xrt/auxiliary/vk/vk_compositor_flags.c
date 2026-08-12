@@ -348,6 +348,73 @@ has_ahardware_buffer_format_conversion(VkFormat format)
 }
 #endif
 
+static VkImageCreateFlags
+get_image_create_flags(enum xrt_swapchain_create_flags create, enum xrt_swapchain_usage_bits xbits)
+{
+	VkImageCreateFlags flags = 0;
+	if ((xbits & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) != 0) {
+		flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	}
+	if ((create & XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT) != 0) {
+		flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
+	}
+	return flags;
+}
+
+static bool
+get_image_format_query(struct vk_bundle *vk,
+                       VkFormat format,
+                       enum xrt_swapchain_create_flags create,
+                       enum xrt_swapchain_usage_bits xbits,
+                       VkPhysicalDeviceImageFormatInfo2 *out_format_info)
+{
+	VkImageUsageFlags usage = vk_csci_get_image_usage_flags(vk, format, xbits);
+	if (usage == 0) {
+		VK_DEBUG(vk, "Format '%s' has no supported image usage for swapchain bits 0x%x!",
+		         vk_format_string(format), xbits);
+		return false;
+	}
+
+	*out_format_info = (VkPhysicalDeviceImageFormatInfo2){
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+	    .format = format,
+	    .type = VK_IMAGE_TYPE_2D,
+	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+	    .usage = usage,
+	    .flags = get_image_create_flags(create, xbits),
+	};
+	return true;
+}
+
+bool
+vk_csci_is_local_image_format_supported(struct vk_bundle *vk,
+                                        VkFormat format,
+                                        enum xrt_swapchain_create_flags create,
+                                        enum xrt_swapchain_usage_bits xbits)
+{
+	VkPhysicalDeviceImageFormatInfo2 format_info;
+	if (!get_image_format_query(vk, format, create, xbits, &format_info)) {
+		return false;
+	}
+
+	VkImageFormatProperties2 format_properties = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+	};
+	VkResult ret =
+	    vk->vkGetPhysicalDeviceImageFormatProperties2(vk->physical_device, &format_info, &format_properties);
+	if (ret == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+		VK_DEBUG(vk, "Format '%s' as a local optimal image is not supported!", vk_format_string(format));
+		return false;
+	}
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkGetPhysicalDeviceImageFormatProperties2: %s for local format '%s'",
+		         vk_result_string(ret), vk_format_string(format));
+		return false;
+	}
+
+	return true;
+}
+
 bool
 vk_csci_is_format_supported(struct vk_bundle *vk,
                             VkFormat format,
@@ -357,7 +424,6 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
 	/*
 	 * First check if the format is supported at all.
 	 */
-	(void)create;
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 	if (!has_ahardware_buffer_format_conversion(format)) {
 		VK_DEBUG(vk, "Format '%s' does not map to a AHardwareBuffer format!", vk_format_string(format));
@@ -400,7 +466,10 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
 	VkExternalMemoryHandleTypeFlags handle_type = vk_csci_get_image_external_handle_type(vk, NULL);
 	VkResult ret;
 
-	VkImageUsageFlags usage = vk_csci_get_image_usage_flags(vk, format, xbits);
+	VkPhysicalDeviceImageFormatInfo2 format_info;
+	if (!get_image_format_query(vk, format, create, xbits, &format_info)) {
+		return false;
+	}
 
 	// In->pNext
 	VkPhysicalDeviceExternalImageFormatInfo external_image_format_info = {
@@ -409,14 +478,7 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
 	};
 
 	// In
-	VkPhysicalDeviceImageFormatInfo2 format_info = {
-	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-	    .pNext = &external_image_format_info,
-	    .format = format,
-	    .type = VK_IMAGE_TYPE_2D,
-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
-	    .usage = usage,
-	};
+	format_info.pNext = &external_image_format_info;
 
 	// Out->pNext
 	VkExternalImageFormatProperties external_format_properties = {
