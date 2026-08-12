@@ -15,6 +15,7 @@
 #include "util/u_debug.h"
 
 #include "comp_vk_client.h"
+#include "vk/vk_image_allocator.h"
 
 // Prefixed with OXR since the only user right now is the OpenXR state tracker.
 DEBUG_GET_ONCE_LOG_OPTION(vulkan_log, "OXR_VULKAN_LOG", U_LOGGING_INFO)
@@ -504,9 +505,29 @@ client_vk_compositor_layer_stereo_projection_depth(struct xrt_compositor *xc,
 	assert(data->type == XRT_LAYER_PROJECTION_DEPTH);
 
 	xcn = to_native_compositor(xc);
+	bool client_local_depth = false;
 	for (uint32_t i = 0; i < data->view_count; ++i) {
 		xscn[i] = to_native_swapchain(xsc[i]);
 		d_xscn[i] = to_native_swapchain(d_xsc[i]);
+		client_local_depth |= client_vk_swapchain(d_xsc[i])->client_local_depth;
+	}
+
+	if (client_local_depth) {
+		/*
+		 * The application has rendered a valid local depth image, but the
+		 * native compositor cannot import it and does not implement depth
+		 * reprojection. Submit the colour projection explicitly instead of
+		 * handing the server a bookkeeping image and pretending it is depth.
+		 * The projection views are a common prefix of both union arms, but
+		 * chroma_key is not: copy both explicitly before changing the type.
+		 */
+		struct xrt_layer_data projection = *data;
+		projection.type = XRT_LAYER_PROJECTION;
+		for (uint32_t i = 0; i < data->view_count; ++i) {
+			projection.proj.v[i] = data->depth.v[i];
+		}
+		projection.proj.chroma_key = data->depth.chroma_key;
+		return xrt_comp_layer_projection(xcn, xdev, xscn, &projection);
 	}
 
 	return xrt_comp_layer_projection_depth(xcn, xdev, xscn, d_xscn, data);
@@ -640,12 +661,71 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 	}
 }
 
+/*
+ * D32S8 cannot be exported by RADV as a linear dma-buf on the AMD compositor
+ * device used by the cross-GPU setup. Keep that depth swapchain local to the
+ * Vulkan client instead. The native compositor only needs an ordinary tiny
+ * swapchain to retain its existing, well-tested image availability state
+ * machine: WiVRn does not consume projection depth in either rendering path.
+ */
+#define CLIENT_LOCAL_DEPTH_FORMAT VK_FORMAT_D32_SFLOAT_S8_UINT
+#define CLIENT_LOCAL_DEPTH_BACKING_FORMAT VK_FORMAT_R8G8B8A8_UNORM
+
+static bool
+is_client_local_depth(const struct client_vk_compositor *c, const struct xrt_swapchain_create_info *info)
+{
+	return c->client_local_depth_supported && info->format == CLIENT_LOCAL_DEPTH_FORMAT &&
+	       (info->bits & XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL) != 0 &&
+	       (info->create & XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT) == 0;
+}
+
+static struct xrt_swapchain_create_info
+make_client_local_depth_backing_info(const struct xrt_swapchain_create_info *info)
+{
+	struct xrt_swapchain_create_info backing = XRT_STRUCT_INIT;
+	backing.create = info->create & XRT_SWAPCHAIN_CREATE_STATIC_IMAGE;
+	backing.bits = XRT_SWAPCHAIN_USAGE_SAMPLED;
+	backing.format = CLIENT_LOCAL_DEPTH_BACKING_FORMAT;
+	backing.sample_count = 1;
+	backing.width = 1;
+	backing.height = 1;
+	backing.face_count = 1;
+	backing.array_size = 1;
+	backing.mip_count = 1;
+	return backing;
+}
+
+static bool
+native_compositor_has_format(const struct client_vk_compositor *c, VkFormat format)
+{
+	for (uint32_t i = 0; i < c->xcn->base.info.format_count; i++) {
+		if (c->xcn->base.info.formats[i] == format) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+client_local_depth_supported(struct client_vk_compositor *c)
+{
+	const enum xrt_swapchain_usage_bits bits = XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL | XRT_SWAPCHAIN_USAGE_SAMPLED;
+	return c->cross_device && native_compositor_has_format(c, CLIENT_LOCAL_DEPTH_BACKING_FORMAT) &&
+	       vk_csci_is_format_supported(&c->vk, CLIENT_LOCAL_DEPTH_FORMAT, 0, bits);
+}
+
 static xrt_result_t
 client_vk_compositor_get_swapchain_create_properties(struct xrt_compositor *xc,
                                                      const struct xrt_swapchain_create_info *info,
                                                      struct xrt_swapchain_create_properties *xsccp)
 {
-	return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), info, xsccp);
+	struct client_vk_compositor *c = client_vk_compositor(xc);
+	if (!is_client_local_depth(c, info)) {
+		return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), info, xsccp);
+	}
+
+	const struct xrt_swapchain_create_info backing = make_client_local_depth_backing_info(info);
+	return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), &backing, xsccp);
 }
 
 static xrt_result_t
@@ -659,9 +739,12 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	struct vk_bundle *vk = &c->vk;
 	VkResult ret;
 	xrt_result_t xret;
+	const bool client_local_depth = is_client_local_depth(c, info);
+	struct xrt_swapchain_create_info backing_info = make_client_local_depth_backing_info(info);
 
 	struct xrt_swapchain_create_properties xsccp = XRT_STRUCT_INIT;
-	xret = xrt_comp_get_swapchain_create_properties(&c->xcn->base, info, &xsccp);
+	xret =
+	    xrt_comp_get_swapchain_create_properties(&c->xcn->base, client_local_depth ? &backing_info : info, &xsccp);
 	if (xret != XRT_SUCCESS) {
 		VK_ERROR(vk, "Failed to get create properties: %u", xret);
 		return xret;
@@ -676,8 +759,9 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	 * these images have to be importable by ours.
 	 */
 	xinfo.cross_device = c->cross_device;
+	const struct xrt_swapchain_create_info *native_info = client_local_depth ? &backing_info : &xinfo;
 
-	if (xinfo.cross_device) {
+	if (xinfo.cross_device && !client_local_depth) {
 		/*
 		 * Ask our own device whether it could import what is about to be
 		 * allocated, before anything is allocated. The compositor's
@@ -708,7 +792,7 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	}
 
 	struct xrt_swapchain_native *xscn = NULL; // Has to be NULL.
-	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
+	xret = xrt_comp_native_create_swapchain(c->xcn, native_info, &xscn);
 
 	if (xret != XRT_SUCCESS) {
 		return xret;
@@ -731,16 +815,45 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	sc->base.base.image_count = xsc->image_count; // Fetch the number of images from the native swapchain.
 	sc->c = c;
 	sc->xscn = xscn;
+	sc->client_local_depth = client_local_depth;
 
-	for (uint32_t i = 0; i < xsc->image_count; i++) {
-		ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i], &sc->mems[i]);
-
+	if (client_local_depth) {
+		struct vk_image_collection local_images = XRT_STRUCT_INIT;
+		xinfo.cross_device = false;
+		ret = vk_ic_allocate(vk, &xinfo, xsc->image_count, &local_images);
 		if (ret != VK_SUCCESS) {
-			return XRT_ERROR_VULKAN;
+			VK_ERROR(vk, "Failed to allocate the client-local %ux%u %s depth swapchain: %s", xinfo.width,
+			         xinfo.height, vk_format_string((VkFormat)xinfo.format), vk_result_string(ret));
+			xrt_swapchain_native_reference(&sc->xscn, NULL);
+			free(sc);
+			return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
 		}
 
-		VK_NAME_IMAGE(vk, sc->base.images[i], "vk_image_collection image");
-		VK_NAME_DEVICE_MEMORY(vk, sc->mems[i], "vk_image_collection device_memory");
+		for (uint32_t i = 0; i < xsc->image_count; i++) {
+			sc->base.images[i] = local_images.images[i].handle;
+			sc->mems[i] = local_images.images[i].memory;
+			local_images.images[i].handle = VK_NULL_HANDLE;
+			local_images.images[i].memory = VK_NULL_HANDLE;
+		}
+		vk_ic_destroy(vk, &local_images);
+
+		VK_WARN(vk,
+		        "Using client-local %s images because the compositor GPU cannot export this depth format; "
+		        "projection depth will be accepted but omitted from compositor submission because WiVRn does "
+		        "not perform depth reprojection",
+		        vk_format_string((VkFormat)xinfo.format));
+	} else {
+		for (uint32_t i = 0; i < xsc->image_count; i++) {
+			ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i],
+			                                  &sc->mems[i]);
+
+			if (ret != VK_SUCCESS) {
+				return XRT_ERROR_VULKAN;
+			}
+
+			VK_NAME_IMAGE(vk, sc->base.images[i], "vk_image_collection image");
+			VK_NAME_DEVICE_MEMORY(vk, sc->mems[i], "vk_image_collection device_memory");
+		}
 	}
 
 	vk_cmd_pool_lock(&c->pool);
@@ -786,8 +899,8 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		    .srcAccessMask = barrier_access_mask,
 		    .dstAccessMask = 0,
 		    .oldLayout = barrier_optimal_layout,
-		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		    .srcQueueFamilyIndex = vk->main_queue->family_index,
+		    .newLayout = client_local_depth ? barrier_optimal_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		    .srcQueueFamilyIndex = client_local_depth ? VK_QUEUE_FAMILY_IGNORED : vk->main_queue->family_index,
 		    /*
 		     * Who is being handed the image.
 		     *
@@ -806,7 +919,9 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		     * acquire; both halves name the same two layouts, as a queue
 		     * family ownership transfer with a layout change requires.
 		     */
-		    .dstQueueFamilyIndex = c->cross_device ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
+		    .dstQueueFamilyIndex =
+		        client_local_depth ? VK_QUEUE_FAMILY_IGNORED
+		                           : (c->cross_device ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL),
 		    .image = sc->base.images[i],
 		    .subresourceRange = subresource_range,
 		};
@@ -991,6 +1106,24 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	}
 
 	c->cross_device = determine_cross_device(c, compositor_deviceUUID);
+	c->client_local_depth_supported = client_local_depth_supported(c);
+	if (c->client_local_depth_supported) {
+		bool already_listed = false;
+		for (uint32_t i = 0; i < c->base.base.info.format_count; i++) {
+			already_listed |= c->base.base.info.formats[i] == CLIENT_LOCAL_DEPTH_FORMAT;
+		}
+
+		if (!already_listed && c->base.base.info.format_count < XRT_MAX_SWAPCHAIN_FORMATS) {
+			c->base.base.info.formats[c->base.base.info.format_count++] = CLIENT_LOCAL_DEPTH_FORMAT;
+			VK_INFO((&c->vk), "Advertising %s through the cross-device client-local depth path",
+			        vk_format_string(CLIENT_LOCAL_DEPTH_FORMAT));
+		} else if (!already_listed) {
+			VK_WARN((&c->vk),
+			        "Cannot advertise %s through the client-local depth path: the swapchain format list is "
+			        "full",
+			        vk_format_string(CLIENT_LOCAL_DEPTH_FORMAT));
+		}
+	}
 
 	ret = vk_cmd_pool_init(&c->vk, &c->pool, 0);
 	if (ret != VK_SUCCESS) {

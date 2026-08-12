@@ -46,6 +46,16 @@ struct client_vk_swapchain
 	//! Non-owning reference to our parent compositor.
 	struct client_vk_compositor *c;
 
+	/*!
+	 * The application-visible images live only on the client's Vulkan device.
+	 *
+	 * Used for depth formats which cannot be represented by the dma-buf path
+	 * shared with a compositor on another GPU. The native swapchain remains as
+	 * a tiny bookkeeping swapchain for image availability; its images are never
+	 * exposed to the application or submitted as depth.
+	 */
+	bool client_local_depth;
+
 	// Memory
 	VkDeviceMemory mems[XRT_MAX_SWAPCHAIN_IMAGES];
 
@@ -88,6 +98,9 @@ struct client_vk_compositor
 	 * DRM format modifier) and which per frame sync path may be used.
 	 */
 	bool cross_device;
+
+	//! Can this client use a local D32S8 swapchain with native bookkeeping?
+	bool client_local_depth_supported;
 
 	bool renderdoc_enabled;
 	VkCommandBuffer dcb;

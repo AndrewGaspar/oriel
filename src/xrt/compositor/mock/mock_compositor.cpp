@@ -62,7 +62,7 @@ mock_compositor_swapchain_release_image(struct xrt_swapchain *xsc, uint32_t inde
 	struct mock_compositor_swapchain *mcsc = mock_compositor_swapchain(xsc);
 	struct mock_compositor *mc = mcsc->mc;
 
-	if (mc->swapchain_hooks.acquire_image) {
+	if (mc->swapchain_hooks.release_image) {
 		return mc->swapchain_hooks.release_image(mc, mcsc, index);
 	}
 	mcsc->acquired[index] = false;
@@ -96,16 +96,16 @@ mock_compositor_swapchain_create(struct xrt_compositor *xc,
 	mcsc->info = *info;
 	mc->next_id++;
 
-	*out_xsc = &mcsc->base.base;
-	if (mc->compositor_hooks.create_swapchain) {
-		return mc->compositor_hooks.create_swapchain(mc, mcsc, info, out_xsc);
-	}
-
 	for (uint32_t i = 0; i < image_count; i++) {
+		mcsc->handles[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
 		mcsc->base.images[i].handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
 		mcsc->base.images[i].use_dedicated_allocation = use_dedicated_allocation;
 	}
 
+	*out_xsc = &mcsc->base.base;
+	if (mc->compositor_hooks.create_swapchain) {
+		return mc->compositor_hooks.create_swapchain(mc, mcsc, info, out_xsc);
+	}
 
 	return XRT_SUCCESS;
 }
