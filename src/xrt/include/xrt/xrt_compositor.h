@@ -17,6 +17,7 @@
 #include "xrt/xrt_limits.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_handles.h"
+#include "xrt/xrt_instance.h"
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_config_have.h"
 #include "xrt/xrt_windows.h"
@@ -966,6 +967,14 @@ struct xrt_session_info
 	//! alignas for 32 bit client support, see @ref ipc-design
 	XRT_ALIGNAS(8) uint64_t flags;
 	uint32_t z_order;
+
+	/*
+	 * Server-populated diagnostics for attributing asynchronous compositor
+	 * work. In-process users leave these zeroed.
+	 */
+	uint32_t debug_client_id;
+	int64_t debug_client_pid;
+	char debug_application_name[XRT_MAX_APPLICATION_NAME_SIZE];
 };
 
 /*!

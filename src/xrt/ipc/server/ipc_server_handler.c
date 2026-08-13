@@ -454,7 +454,13 @@ ipc_handle_session_create(volatile struct ipc_client_state *ics,
 	// This is false in headless sessions, don't create a native compositor.
 	xcn_ptr = create_native_compositor ? &xcn : NULL;
 
-	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, xsi, &xs, xcn_ptr);
+	struct xrt_session_info server_xsi = *xsi;
+	server_xsi.debug_client_id = ics->client_state.id;
+	server_xsi.debug_client_pid = (int64_t)ics->client_state.pid;
+	snprintf(server_xsi.debug_application_name, sizeof(server_xsi.debug_application_name), "%s",
+	         ics->client_state.info.application_name);
+
+	xrt_result_t xret = xrt_system_create_session(ics->server->xsys, &server_xsi, &xs, xcn_ptr);
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}

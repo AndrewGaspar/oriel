@@ -128,13 +128,14 @@ is_pushed_or_waiting_locked(struct multi_compositor *mc)
 }
 
 static void
-wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr)
+wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr, int64_t frame_id)
 {
 	COMP_TRACE_MARKER();
 	xrt_result_t ret = XRT_SUCCESS;
 
 	// 100ms
 	int64_t timeout_ns = 100 * U_TIME_1MS_IN_NS;
+	uint32_t timeout_count = 0;
 
 	do {
 		ret = xrt_compositor_fence_wait(*xcf_ptr, timeout_ns);
@@ -142,14 +143,26 @@ wait_fence(struct multi_compositor *mc, struct xrt_compositor_fence **xcf_ptr)
 			break;
 		}
 
-		U_LOG_W("Waiting on client fence timed out > 100ms!");
+		timeout_count++;
+		U_LOG_W("Waiting on client fence timed out > 100ms! client=%u pid=%" PRIi64 " app='%s' frame=%" PRIi64
+		        " timeout_count=%u",
+		        mc->xsi.debug_client_id, mc->xsi.debug_client_pid,
+		        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>",
+		        frame_id, timeout_count);
 	} while (os_thread_helper_is_running(&mc->wait_thread.oth));
 
 	xrt_compositor_fence_destroy(xcf_ptr);
 
-	if (ret != XRT_SUCCESS) {
-		U_LOG_E("Fence waiting failed!");
-	}
+	if (ret != XRT_SUCCESS)
+		U_LOG_E("Fence waiting failed! client=%u pid=%" PRIi64 " app='%s' frame=%" PRIi64 " result=%d",
+		        mc->xsi.debug_client_id, mc->xsi.debug_client_pid,
+		        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>",
+		        frame_id, ret);
+	else if (timeout_count > 0)
+		U_LOG_I("Client fence recovered after %u timeout(s): client=%u pid=%" PRIi64 " app='%s' frame=%" PRIi64,
+		        timeout_count, mc->xsi.debug_client_id, mc->xsi.debug_client_pid,
+		        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>",
+		        frame_id);
 }
 
 static void
@@ -296,7 +309,7 @@ run_func(void *ptr)
 			wait_semaphore(mc, &xcsem, value);
 		}
 		if (xcf != NULL) {
-			wait_fence(mc, &xcf);
+			wait_fence(mc, &xcf, frame_id);
 		}
 
 		// Sample time outside of lock.
@@ -1009,6 +1022,9 @@ multi_compositor_create(struct multi_system_compositor *msc,
 	mc->msc = msc;
 	mc->xses = xses;
 	mc->xsi = *xsi;
+	U_LOG_I("Client fence attribution enabled: client=%u pid=%" PRIi64 " app='%s'", mc->xsi.debug_client_id,
+	        mc->xsi.debug_client_pid,
+	        mc->xsi.debug_application_name[0] != '\0' ? mc->xsi.debug_application_name : "<unknown>");
 
 	os_mutex_init(&mc->slot_lock);
 	os_thread_helper_init(&mc->wait_thread.oth);
