@@ -73,6 +73,12 @@ struct comp_vulkan_arguments
 	 * ("/dev/dri/renderD128" or "renderD128") or a device UUID in hex. NULL or empty if not used.
 	 */
 	const char *client_gpu_name;
+
+	/*!
+	 * Name of the GPU to select, spelled like @ref client_gpu_name. Takes precedence over @ref selected_gpu_index
+	 * and @ref selected_gpu_uuid, and it is an error if there is no such GPU. NULL or empty if not used.
+	 */
+	const char *selected_gpu_name;
 };
 
 /*!

@@ -791,6 +791,7 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    .selected_gpu_index = c->settings.selected_gpu_index,
 	    .client_gpu_index = c->settings.client_gpu_index,
 	    .client_gpu_name = c->settings.client_gpu_name,
+	    .selected_gpu_name = c->settings.selected_gpu_name,
 	    .timeline_semaphore = true, // Flag is optional, not a hard requirement.
 	};
 

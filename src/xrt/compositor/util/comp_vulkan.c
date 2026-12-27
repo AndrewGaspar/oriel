@@ -106,9 +106,17 @@ get_device_uuid(struct vk_bundle *vk, int gpu_index, xrt_uuid_t *uuid)
 	return true;
 }
 
+static int
+find_gpu_index_by_name(struct vk_bundle *vk, const char *what, const char *name);
+
 static VkResult
 resolve_selected_gpu_index(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args, int *out_index)
 {
+	if (vk_args->selected_gpu_name != NULL && vk_args->selected_gpu_name[0] != '\0') {
+		*out_index = find_gpu_index_by_name(vk, "Compositor", vk_args->selected_gpu_name);
+		return *out_index >= 0 ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+	}
+
 	if (!vk_args->lookup_with_uuid) {
 		*out_index = vk_args->selected_gpu_index;
 		return VK_SUCCESS;
@@ -287,10 +295,10 @@ is_gpu_named(struct vk_bundle *vk, VkPhysicalDevice physical_device, const char 
 
 /*!
  * Finds the one GPU with the given name, returns -1 and says why if there isn't exactly one. Two are possible when
- * two drivers are installed for the same GPU, guessing would pick the client's driver by enumeration order.
+ * two drivers are installed for the same GPU, guessing would pick the driver by enumeration order.
  */
 static int
-find_gpu_index_by_name(struct vk_bundle *vk, const char *name)
+find_gpu_index_by_name(struct vk_bundle *vk, const char *what, const char *name)
 {
 	VkPhysicalDevice *phys = NULL;
 	uint32_t gpu_count = 0;
@@ -320,9 +328,9 @@ find_gpu_index_by_name(struct vk_bundle *vk, const char *name)
 	}
 
 	VK_ERROR(vk,
-	         "Client GPU '%s' matches %u of the %u GPUs visible to this process, need exactly one. Use a DRM node "
+	         "%s GPU '%s' matches %u of the %u GPUs visible to this process, need exactly one. Use a DRM node "
 	         "(renderD128) or a device UUID, and check that VK_DRIVER_FILES does not hide its driver.",
-	         name, match_count, gpu_count);
+	         what, name, match_count, gpu_count);
 
 	return -1;
 }
@@ -337,7 +345,7 @@ fill_in_results(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 	vk_res->client_gpu_index = vk_args->client_gpu_index;
 	if (vk_args->client_gpu_name != NULL && vk_args->client_gpu_name[0] != '\0') {
 		// Falls back to the GPU used by the compositor below if not found.
-		vk_res->client_gpu_index = find_gpu_index_by_name(vk, vk_args->client_gpu_name);
+		vk_res->client_gpu_index = find_gpu_index_by_name(vk, "Client", vk_args->client_gpu_name);
 	}
 
 	// Store physical device UUID for compositor in settings

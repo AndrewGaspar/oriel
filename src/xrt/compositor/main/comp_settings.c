@@ -28,6 +28,7 @@ DEBUG_GET_ONCE_NUM_OPTION(vk_display, "XRT_COMPOSITOR_FORCE_VK_DISPLAY", -1)
 DEBUG_GET_ONCE_BOOL_OPTION(force_xcb, "XRT_COMPOSITOR_FORCE_XCB", false)
 DEBUG_GET_ONCE_BOOL_OPTION(force_wayland, "XRT_COMPOSITOR_FORCE_WAYLAND", false)
 DEBUG_GET_ONCE_NUM_OPTION(force_gpu_index, "XRT_COMPOSITOR_FORCE_GPU_INDEX", -1)
+DEBUG_GET_ONCE_OPTION(gpu, "XRT_COMPOSITOR_GPU", NULL)
 DEBUG_GET_ONCE_NUM_OPTION(force_client_gpu_index, "XRT_COMPOSITOR_FORCE_CLIENT_GPU_INDEX", -1)
 DEBUG_GET_ONCE_OPTION(client_gpu, "XRT_COMPOSITOR_CLIENT_GPU", NULL)
 DEBUG_GET_ONCE_NUM_OPTION(desired_mode, "XRT_COMPOSITOR_DESIRED_MODE", -1)
@@ -176,6 +177,7 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 	s->log_level = debug_get_log_option_log();
 	s->print_modes = debug_get_bool_option_print_modes();
 	s->selected_gpu_index = debug_get_num_option_force_gpu_index();
+	s->selected_gpu_name = debug_get_option_gpu();
 	s->client_gpu_index = debug_get_num_option_force_client_gpu_index();
 	s->client_gpu_name = debug_get_option_client_gpu();
 	s->desired_mode = debug_get_num_option_desired_mode();

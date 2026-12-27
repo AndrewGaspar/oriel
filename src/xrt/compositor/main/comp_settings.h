@@ -90,6 +90,9 @@ struct comp_settings
 	//! may be forced by user
 	int selected_gpu_index;
 
+	//! Name of the GPU to composite on, see @ref comp_vulkan_arguments::selected_gpu_name, may be NULL.
+	const char *selected_gpu_name;
+
 	//! Vulkan physical device index for clients to use, forced by user
 	int client_gpu_index;
 
