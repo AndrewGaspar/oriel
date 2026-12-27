@@ -48,6 +48,8 @@ def test_views():
             for c in n.query("clients"):
                 print("      window", c["class"], c["title"], c["at"], c["size"], "xwayland", c["xwayland"], "pinned", c["pinned"])
             print("      panel: weaving", n.panel().get("srWeaving"), "| recommended", s.all("recommended")[-1][2:4], "| flags", s.all("locate_result")[-1][3])
+            told = (n.logs / "service1.log").read_text() + (n.logs / "mod.log").read_text()
+            check(f"{api}: the game is on the GPU that the service names", "matches 0" not in told and "Did not find the runtime suggested GPU" not in told)
             check(f"{api}: the output's window is one half per eye, by its tag", bool(n.panel().get("srWeaving")))
             picture(n, s, f"{api} still", (0, 0.12, 0.65))
             n.end(eyes)
@@ -257,7 +259,8 @@ def test_sessions():
         n.eyes("--at", "0,0.12,0.65")
         files = lambda: sorted(re.sub(r"\d+", "N", os.readlink(f)) for f in pathlib.Path(f"/proc/{service.pid}/fd").iterdir())
         memory = lambda: int(next(line for line in pathlib.Path(f"/proc/{service.pid}/status").read_text().splitlines() if line.startswith("VmRSS")).split()[1]) // 1024
-        s = n.game(MOD_SESSIONS=count)
+        # With work for the GPU, so that the swapchains are destroyed while it still draws.
+        s = n.game(MOD_SESSIONS=count, MOD_LOAD=600, OXR_VULKAN_LOG="debug")
         n.wait("ten sessions", lambda: len(s.all("session")) >= 10, 60)
         first = files(), memory()
         began = time.monotonic()
@@ -272,7 +275,15 @@ def test_sessions():
         print(f"      its memory: {first[1]} to {last[1]} MB")
         check("the service still runs", service.poll() is None)
         picture(n, s, "after all sessions", (0, 0.12, 0.65))
+        check("the game's device was not lost", not lost_device(n, s, "mod"))
+        waits = [float(ms) for ms in re.findall(r"Waited ([0-9.]+) ms for the GPU before", (n.logs / "mod.log").read_text(errors="replace"))]
+        print(f"      swapchains destroyed: {len(waits)}, with the GPU still at work: {sum(w > 0.1 for w in waits)}, longest wait {max(waits, default=0):.1f} ms")
         s.close()
+
+
+def lost_device(n, s, name):
+    """Presenting fails from then on, and DXVK and vkd3d say so."""
+    return bool(s.all("present")) or re.search(r"DEVICE_LOST|device lost|DEVICE_REMOVED", (n.logs / f"{name}.log").read_text(errors="replace"), re.I) is not None
 
 
 def test_launches():
@@ -281,13 +292,20 @@ def test_launches():
     with Rig() as n:
         service = n.service()
         n.eyes("--at", "0,0.12,0.65")
-        crashed = 0
+        crashed, lost, shown = [], [], 0
         for i in range(count):
-            s = n.game(name=f"mod{i % 3}")
-            time.sleep(0.5)
+            # With both APIs, and with and without work for the GPU of its own.
+            s = n.game(name=f"mod{i}", MOD_API="d3d12" if i % 3 == 2 else "d3d11", MOD_LOAD=600 if i % 3 == 1 else 0)
+            time.sleep(0.7)
             s.close()
-            crashed += s.proc.returncode != 0
-        print(f"      {crashed} of {count} games did not exit cleanly after saying they ended")
+            shown += len(s.all("views")) > 5
+            if lost_device(n, s, f"mod{i}"):
+                lost.append(i)
+            if s.proc.returncode != 0:
+                crashed.append((i, s.proc.returncode))
+        check("no game lost its device", not lost, f"{len(lost)} of {count} {lost}")
+        check("every game showed pictures", shown == count, f"{shown} of {count}")
+        print(f"      crashes at quit, after the game said that it ended: {len(crashed)} of {count} {crashed}")
         check(f"the service survives {count} games", service.poll() is None)
 
 
@@ -400,6 +418,44 @@ def test_late():
         errors = [min(marker_error(p, v) for _, v in told) for p in pictures]
         check("both eyes always from the same frame", max(errors) <= 4, f"at most {max(errors):.1f} px off")
         s.close()
+
+
+def frame_time(n, rounds):
+    """How long the game takes for a frame with nothing to hold it back, in milliseconds, so what its GPU needs."""
+    s = rig.Game(n, wait="second,", MOD_START=10**9, MOD_LOAD=rounds)
+    time.sleep(3)
+    loops = sorted(int(line[4]) for line in s.all("second")[1:])
+    s.close()
+    return 1000 / loops[len(loops) // 2]
+
+
+def test_load():
+    want = float(os.environ.get("S3D_LOAD_MS", "9.7"))
+    size = os.environ.get("S3D_EYE", "1920x2160")
+    print(f"load: {size} per eye, beside {want} ms of the game's own work on the GPU")
+    with Rig(hz=int(os.environ.get("S3D_HZ", "60"))) as n:
+        n.eyes("--source", "sway", "--at", "0,0.12,0.65")
+        # The rest of the game's frame takes time as well, so by the difference between two loads.
+        few, many = frame_time(n, 600), frame_time(n, 1200)
+        rounds = round(want * 600 / (many - few))
+        print(f"      the load: {rounds} rounds, 600 took {few:.1f} ms and 1200 {many:.1f} ms with the rest of the frame")
+        n.service(SCREEN3D_VIEW_PX=size)
+        s = n.game(MOD_LOAD=rounds, MOD_LAYOUT="sbs", MOD_FRAMES=1)
+        settle(n)
+        rows, new, span = rate(n, float(os.environ.get("S3D_SECONDS", "20")))
+        check("at least 55 new pictures per second", len(new) / span >= 55, f"{len(new) / span:.1f}, output {(len(rows) - 1) / span:.1f}")
+        print("      between new pictures, ms:", percentiles([(b[3] - a[3]) / 1e6 for a, b in zip(new, new[1:])]))
+        print("      picture's time until shown, ms:", percentiles([(r[3] - r[1]) / 1e6 for r in new]))
+        frames = [f for f in rig.session_frames(n.metrics) if f.get("gpu_done") and f.get("woke")][-len(new):]
+        print("      handed in until the game's GPU was done, ms:", percentiles([(f["gpu_done"] - f["delivered"]) / 1e6 for f in frames]))
+        print("      xrWaitFrame returned until the GPU was done, ms:", percentiles([(f["gpu_done"] - f["woke"]) / 1e6 for f in frames]))
+        picture = [find_markers(look(n, n.logs / f"load-{i}.png", FULL)) for i in range(4)]
+        time.sleep(0.5)
+        told = views_and_times(s)
+        errors = [min(marker_error(p, v) for _, v in told) for p in picture]
+        check("both eyes' pixels belong to one frame's views", max(errors) <= 4, f"at most {max(errors):.1f} px off")
+        s.close()
+        check("the game's device was not lost", not lost_device(n, s, "mod"))
 
 
 def test_hidden():
