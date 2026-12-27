@@ -206,6 +206,42 @@ TEST_CASE("pacing_screen_inexact_reports")
 	}
 }
 
+// A desktop that was held up may start its refreshes anew, anywhere between two of the old ones.
+TEST_CASE("pacing_screen_phase_jump")
+{
+	const int hz = GENERATE(60, 120, 165);
+	const int percent = GENERATE(10, 30, 45, 50, 55, 70, 90);
+	CAPTURE(hz, percent);
+
+	Pacer pacer(LIMIT_60);
+	Screen screen{SECOND / hz, START + 1234567};
+
+	int64_t now = START;
+	int64_t lead = 0;
+	for (int i = 0; i < 200; i++) {
+		if (i == 100) {
+			screen.phase += screen.refresh * percent / 100;
+		}
+		const Frame f = pacer.predict(now);
+		const int64_t shown = screen.shows(f.present);
+		u_pc_screen_presented(pacer.upc, f.id, shown, screen.refresh);
+		now = f.present + MS / 2;
+
+		// The pictures appear as soon after the hand over as before, so apps must not be asked for later ones.
+		if (i == 99) {
+			lead = f.display - f.wake_up;
+		}
+		if (i >= 99) {
+			CHECK(f.display - f.wake_up == lead);
+		}
+
+		// Three reports to notice it. Less than a quarter of a period is smoothed out instead.
+		if (i > (percent == 10 || percent == 90 ? 180 : 103)) {
+			CHECK(std::abs(f.display - shown) < MS / 10);
+		}
+	}
+}
+
 //! An app whose frames take longer than a period on the GPU, but overlap. Returns the period that it is asked for.
 static int64_t
 overlapping_app_period(xrt_result_t (*create)(struct u_pacing_app_factory **))

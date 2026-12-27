@@ -29,6 +29,14 @@
  */
 #define PHASE_DIVISOR 16
 
+/*!
+ * So many reports in a row have to agree that the refreshes are at another time than expected, before the expectation
+ * jumps there. That happens when a desktop starts its refresh cycle anew, for example after it was held up. Following
+ * it with @ref PHASE_DIVISOR takes dozens of frames, and beyond half a period it goes the wrong way. Meanwhile each
+ * picture looks as if it was one refresh late, so apps would be asked for pictures a whole period further ahead.
+ */
+#define JUMP_COUNT 3
+
 //! More refreshes than this between hand over and display isn't a delay but a hidden window.
 #define MAX_DELAY 8
 
@@ -62,6 +70,10 @@ struct screen_pacer
 
 	//! The refresh that the last frame was made for.
 	int64_t last_refresh_ns;
+
+	//! How far the last reports were from the expected refreshes, only counts those in a row that agree.
+	int64_t jump_ns;
+	uint32_t jump_count;
 
 	//! How many refreshes later than intended the last pictures appeared, a ring buffer.
 	int32_t delays[DELAY_COUNT];
@@ -111,6 +123,49 @@ align_to_refresh(const struct screen_pacer *sp, int64_t time_ns)
 	const int64_t half_ns = sp->refresh_period_ns / 2;
 	return sp->known_refresh_ns +
 	       div_ceil(time_ns - sp->known_refresh_ns - half_ns, sp->refresh_period_ns) * sp->refresh_period_ns;
+}
+
+//! From the nearest expected refresh, at most half a period in either direction.
+static int64_t
+calc_phase_error(const struct screen_pacer *sp, int64_t time_ns)
+{
+	return time_ns - align_to_refresh(sp, time_ns);
+}
+
+/*!
+ * Learns from a report when the refreshes are.
+ *
+ * @return False if the time doesn't fit to the others, nothing else can be learned from such a report.
+ */
+static bool
+update_phase(struct screen_pacer *sp, int64_t presented_ns)
+{
+	const int64_t error_ns = calc_phase_error(sp, presented_ns);
+
+	if (llabs(error_ns) <= sp->refresh_period_ns / 4) {
+		sp->known_refresh_ns = presented_ns - error_ns + error_ns / PHASE_DIVISOR;
+		sp->jump_count = 0;
+		return true;
+	}
+
+	// Half a period early and half a period late are the same.
+	int64_t change_ns = llabs(error_ns - sp->jump_ns);
+	change_ns = MIN(change_ns, sp->refresh_period_ns - change_ns);
+	const bool agrees = sp->jump_count > 0 && change_ns <= sp->refresh_period_ns / 8;
+
+	sp->jump_ns = error_ns;
+	sp->jump_count = agrees ? sp->jump_count + 1 : 1;
+	if (sp->jump_count < JUMP_COUNT) {
+		return false;
+	}
+
+	sp->known_refresh_ns = presented_ns;
+	sp->jump_count = 0;
+
+	// Made for refreshes that don't exist, it can't be said how late they are.
+	U_ZERO_ARRAY(sp->frames);
+
+	return false;
 }
 
 //! The middle one, a single picture that was late doesn't change it.
@@ -267,9 +322,9 @@ u_pc_screen_presented(struct u_pacing_compositor *upc, int64_t frame_id, int64_t
 
 	if (new_period || sp->known_refresh_ns == 0) {
 		sp->known_refresh_ns = presented_ns;
-	} else {
-		const int64_t expected_ns = align_to_refresh(sp, presented_ns);
-		sp->known_refresh_ns = expected_ns + (presented_ns - expected_ns) / PHASE_DIVISOR;
+		sp->jump_count = 0;
+	} else if (!update_phase(sp, presented_ns)) {
+		return;
 	}
 
 	const struct frame *f = &sp->frames[frame_id % FRAME_COUNT];
