@@ -766,6 +766,7 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    .only_compute_queue = c->settings.use_compute,
 	    .selected_gpu_index = c->settings.selected_gpu_index,
 	    .client_gpu_index = c->settings.client_gpu_index,
+	    .client_gpu_name = c->settings.client_gpu_name,
 	    .timeline_semaphore = true, // Flag is optional, not a hard requirement.
 	};
 

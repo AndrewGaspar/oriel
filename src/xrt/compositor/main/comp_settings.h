@@ -93,6 +93,9 @@ struct comp_settings
 	//! Vulkan physical device index for clients to use, forced by user
 	int client_gpu_index;
 
+	//! Name of the GPU for clients to use, see @ref comp_vulkan_arguments::client_gpu_name, may be NULL.
+	const char *client_gpu_name;
+
 
 	//! Vulkan device UUID selected by comp_settings_check_vulkan_caps, valid across Vulkan instances
 	xrt_uuid_t selected_gpu_deviceUUID;

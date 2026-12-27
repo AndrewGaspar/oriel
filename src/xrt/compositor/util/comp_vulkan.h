@@ -67,6 +67,12 @@ struct comp_vulkan_arguments
 
 	//! Vulkan physical device index for clients to use, -1 for auto.
 	int client_gpu_index;
+
+	/*!
+	 * Name of the GPU for clients to use, takes precedence over @ref client_gpu_index. A DRM node
+	 * ("/dev/dri/renderD128" or "renderD128") or a device UUID in hex. NULL or empty if not used.
+	 */
+	const char *client_gpu_name;
 };
 
 /*!

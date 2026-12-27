@@ -19,6 +19,10 @@
 
 #include "util/comp_vulkan.h"
 
+#include <ctype.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 
@@ -183,6 +187,146 @@ get_device_luid(struct vk_bundle *vk, int gpu_index, xrt_luid_t *luid)
 	return true;
 }
 
+static bool
+physical_device_has_extension(struct vk_bundle *vk, VkPhysicalDevice physical_device, const char *name)
+{
+	VkExtensionProperties *props = NULL;
+	uint32_t prop_count = 0;
+
+	VkResult ret = vk_enumerate_physical_device_extension_properties( //
+	    vk,                                                           // vk_bundle
+	    physical_device,                                              // physical_device
+	    NULL,                                                         // layer_name
+	    &prop_count,                                                  // out_prop_count
+	    &props);                                                      // out_props
+	if (ret != VK_SUCCESS) {
+		return false;
+	}
+
+	bool found = false;
+	for (uint32_t i = 0; i < prop_count && !found; i++) {
+		found = strcmp(props[i].extensionName, name) == 0;
+	}
+
+	free(props);
+
+	return found;
+}
+
+//! Compares the UUID to a hex string, ignoring case and any '-', ':' and ' ' in the string.
+static bool
+is_uuid_spelled(const uint8_t uuid[XRT_UUID_SIZE], const char *str)
+{
+	size_t nibble = 0;
+
+	for (; *str != '\0'; str++) {
+		const char c = (char)tolower((unsigned char)*str);
+		if (c == '-' || c == ':' || c == ' ') {
+			continue;
+		}
+		if (!isxdigit((unsigned char)c) || nibble >= XRT_UUID_SIZE * 2) {
+			return false;
+		}
+
+		const uint8_t value = (uint8_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+		const uint8_t byte = uuid[nibble / 2];
+		if (value != (nibble % 2 == 0 ? byte >> 4 : byte & 0x0f)) {
+			return false;
+		}
+		nibble++;
+	}
+
+	return nibble == XRT_UUID_SIZE * 2;
+}
+
+static bool
+is_drm_node_spelled(const char *prefix, int64_t minor, const char *str)
+{
+	const char dir[] = "/dev/dri/";
+	if (strncmp(str, dir, strlen(dir)) == 0) {
+		str += strlen(dir);
+	}
+
+	char node[32];
+	snprintf(node, sizeof(node), "%s%" PRIi64, prefix, minor);
+
+	return strcmp(str, node) == 0;
+}
+
+static bool
+is_gpu_named(struct vk_bundle *vk, VkPhysicalDevice physical_device, const char *name)
+{
+	VkPhysicalDeviceIDProperties pdidp = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+	};
+	VkPhysicalDeviceProperties2 pdp2 = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+	    .pNext = &pdidp,
+	};
+
+#ifdef VK_EXT_physical_device_drm
+	VkPhysicalDeviceDrmPropertiesEXT pddp = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+	};
+	if (physical_device_has_extension(vk, physical_device, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) {
+		pdidp.pNext = &pddp;
+	}
+#endif
+
+	vk->vkGetPhysicalDeviceProperties2(physical_device, &pdp2);
+
+#ifdef VK_EXT_physical_device_drm
+	if ((pddp.hasRender && is_drm_node_spelled("renderD", pddp.renderMinor, name)) ||
+	    (pddp.hasPrimary && is_drm_node_spelled("card", pddp.primaryMinor, name))) {
+		return true;
+	}
+#endif
+
+	return is_uuid_spelled(pdidp.deviceUUID, name);
+}
+
+/*!
+ * Finds the one GPU with the given name, returns -1 and says why if there isn't exactly one. Two are possible when
+ * two drivers are installed for the same GPU, guessing would pick the client's driver by enumeration order.
+ */
+static int
+find_gpu_index_by_name(struct vk_bundle *vk, const char *name)
+{
+	VkPhysicalDevice *phys = NULL;
+	uint32_t gpu_count = 0;
+
+	VkResult ret = vk_enumerate_physical_devices( //
+	    vk,                                       // vk_bundle
+	    &gpu_count,                               // out_physical_device_count
+	    &phys);                                   // out_physical_devices
+	if (ret != VK_SUCCESS) {
+		VK_ERROR_RET(vk, "vk_enumerate_physical_devices", "Failed to enumerate physical devices.", ret);
+		return -1;
+	}
+
+	int found = -1;
+	uint32_t match_count = 0;
+	for (uint32_t i = 0; i < gpu_count; i++) {
+		if (is_gpu_named(vk, phys[i], name)) {
+			found = (int)i;
+			match_count++;
+		}
+	}
+
+	free(phys);
+
+	if (match_count == 1) {
+		return found;
+	}
+
+	VK_ERROR(vk,
+	         "Client GPU '%s' matches %u of the %u GPUs visible to this process, need exactly one. Use a DRM node "
+	         "(renderD128) or a device UUID, and check that VK_DRIVER_FILES does not hide its driver.",
+	         name, match_count, gpu_count);
+
+	return -1;
+}
+
 VkResult
 fill_in_results(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_args, struct comp_vulkan_results *vk_res)
 {
@@ -191,6 +335,10 @@ fill_in_results(struct vk_bundle *vk, const struct comp_vulkan_arguments *vk_arg
 
 	// Grab the suggested device index for the client to use
 	vk_res->client_gpu_index = vk_args->client_gpu_index;
+	if (vk_args->client_gpu_name != NULL && vk_args->client_gpu_name[0] != '\0') {
+		// Falls back to the GPU used by the compositor below if not found.
+		vk_res->client_gpu_index = find_gpu_index_by_name(vk, vk_args->client_gpu_name);
+	}
 
 	// Store physical device UUID for compositor in settings
 	if (vk_res->selected_gpu_index >= 0) {
