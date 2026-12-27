@@ -36,6 +36,10 @@ target_link_libraries(
 		aux_render_cache
 	)
 
+if(XRT_HAVE_LINUX AND NOT ANDROID)
+	target_link_libraries(comp_main PRIVATE aux_util_linux_realtime)
+endif()
+
 if(XRT_HAVE_XCB)
 	target_sources(comp_main PRIVATE comp_window_xcb.c)
 	target_include_directories(comp_main SYSTEM PRIVATE ${XCB_INCLUDE_DIRS})

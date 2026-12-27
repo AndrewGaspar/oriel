@@ -16,6 +16,9 @@
 #include "util/u_debug.h"
 #include "util/u_pretty_print.h"
 #include "util/u_thread_priority.h"
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+#include "util/u_linux_realtime.h"
+#endif
 
 #include "vk/vk_surface_info.h"
 
@@ -49,6 +52,12 @@
 DEBUG_GET_ONCE_NUM_OPTION(preferred_at_least_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 2)
 DEBUG_GET_ONCE_BOOL_OPTION(use_present_wait, "XRT_COMPOSITOR_USE_PRESENT_WAIT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(use_display_timing, "XRT_COMPOSITOR_USE_DISPLAY_TIMING", true)
+
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+// Same gate and priority as the render thread, see comp_multi_system.c for why.
+DEBUG_GET_ONCE_BOOL_OPTION(thread_realtime, "XRT_COMPOSITOR_THREAD_REALTIME", false)
+DEBUG_GET_ONCE_NUM_OPTION(thread_rt_priority, "XRT_COMPOSITOR_THREAD_RT_PRIORITY", 10)
+#endif
 
 static inline struct vk_bundle *
 get_vk(struct comp_target_swapchain *cts)
@@ -572,8 +581,18 @@ run_vblank_event_thread(void *ptr)
 	os_thread_name_self("VBlank Events");
 	U_TRACE_SET_THREAD_NAME("VBlank Events");
 
+#if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
+	// Only when opted in, and only to a bounded priority.
+	if (debug_get_bool_option_thread_realtime()) {
+		u_linux_try_to_set_bounded_realtime_priority_on_thread( //
+		    U_LOGGING_INFO,                                     //
+		    "VBlank Events",                                    //
+		    (int)debug_get_num_option_thread_rt_priority());    //
+	}
+#else
 	// Try to raise priority of this thread.
 	u_try_to_set_realtime_priority_on_thread(U_LOGGING_INFO, "VBlank Events");
+#endif
 
 	os_thread_helper_lock(&cts->vblank.event_thread);
 
