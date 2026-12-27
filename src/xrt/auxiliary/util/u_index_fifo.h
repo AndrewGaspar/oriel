@@ -65,6 +65,18 @@ u_index_fifo_pop(struct u_index_fifo *uif, uint32_t *out_index)
 	return 0;
 }
 
+//! Takes back what was pushed last.
+static inline int
+u_index_fifo_unpush(struct u_index_fifo *uif)
+{
+	if (u_index_fifo_is_empty(uif)) {
+		return -1;
+	}
+
+	uif->end = (uif->end + U_MAX_FIFO_INDICES - 1) % U_MAX_FIFO_INDICES;
+	return 0;
+}
+
 static inline int
 u_index_fifo_push(struct u_index_fifo *uif, uint32_t index)
 {

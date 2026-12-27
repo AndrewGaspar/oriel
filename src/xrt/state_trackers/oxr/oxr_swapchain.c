@@ -218,6 +218,19 @@ oxr_swapchain_common_acquire(struct oxr_logger *log, struct oxr_swapchain *sc, u
 	return XR_SUCCESS;
 }
 
+void
+oxr_swapchain_common_undo_acquire(struct oxr_logger *log, struct oxr_swapchain *sc, uint32_t index)
+{
+	xrt_result_t xret = xrt_swapchain_release_image(sc->swapchain, index);
+	if (xret != XRT_SUCCESS) {
+		oxr_warn(log, "Could not give back image %u", index);
+	}
+
+	u_index_fifo_unpush(&sc->acquired.fifo);
+	sc->acquired.num--;
+	sc->images[index].state = OXR_IMAGE_STATE_READY;
+}
+
 XrResult
 oxr_swapchain_common_wait(struct oxr_logger *log, struct oxr_swapchain *sc, XrDuration timeout)
 {

@@ -66,6 +66,18 @@ XrResult
 oxr_swapchain_common_acquire(struct oxr_logger *log, struct oxr_swapchain *sc, uint32_t *out_index);
 
 /*!
+ * Gives back the image that was acquired last, for when the rest of the acquire
+ * call fails and the app never gets to know the index. Without this the app
+ * draws into one image and we show another from then on.
+ *
+ * @param log   Logger set with the current OpenXR function call context.
+ * @param sc    Swapchain.
+ * @param index From @ref oxr_swapchain_common_acquire.
+ */
+void
+oxr_swapchain_common_undo_acquire(struct oxr_logger *log, struct oxr_swapchain *sc, uint32_t index);
+
+/*!
  * The shared code of the wait call used by all graphics APIs.
  *
  * @param log     Logger set with the current OpenXR function call context.
