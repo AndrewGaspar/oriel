@@ -430,6 +430,16 @@ comp_relay_images_copy(struct comp_relay_images *cri, uint32_t index)
 	}
 
 	struct vk_bundle *vk = &cri->relay->vk;
+
+	if (cri->unfinished) {
+		VkResult last = vk->vkWaitForFences(vk->device, 1, &cri->fence, VK_TRUE, 0);
+		if (last != VK_SUCCESS) {
+			return last;
+		}
+		vk->vkResetFences(vk->device, 1, &cri->fence);
+		cri->unfinished = false;
+	}
+
 	const VkSubmitInfo submit = {
 	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 	    .commandBufferCount = 1,
@@ -442,6 +452,7 @@ comp_relay_images_copy(struct comp_relay_images *cri, uint32_t index)
 
 	ret = vk->vkWaitForFences(vk->device, 1, &cri->fence, VK_TRUE, COPY_TIMEOUT_NS);
 	if (ret != VK_SUCCESS) {
+		cri->unfinished = true;
 		VK_ERROR(vk, "vkWaitForFences: %s", vk_result_string(ret));
 		return ret;
 	}

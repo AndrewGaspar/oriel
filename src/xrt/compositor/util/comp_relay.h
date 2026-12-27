@@ -50,6 +50,9 @@ struct comp_relay_images
 	VkCommandBuffer cmds[XRT_MAX_SWAPCHAIN_IMAGES];
 	VkFence fence;
 
+	//! A copy took too long, the fence can't be used for another one before that is done.
+	bool unfinished;
+
 	//! Has the app released the image since it was last copied?
 	bool changed[XRT_MAX_SWAPCHAIN_IMAGES];
 };
