@@ -210,10 +210,19 @@ oxr_system_select(struct oxr_logger *log,
 	}
 
 	struct xrt_device *xdev = GET_STATIC_XDEV_BY_ROLE(selected, head);
-	if (xdev->supported.form_factor_check &&
-	    !xrt_device_is_form_factor_available(xdev, xr_form_factor_to_xrt(form_factor))) {
-		return oxr_error(log, XR_ERROR_FORM_FACTOR_UNAVAILABLE, "request form factor %i is unavailable now",
-		                 form_factor);
+	if (xdev->supported.form_factor_check) {
+		bool available = false;
+		xrt_result_t xret =
+		    xrt_device_is_form_factor_available(xdev, xr_form_factor_to_xrt(form_factor), &available);
+		if (xret != XRT_SUCCESS) {
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE,
+			                 "Call to xrt_device_is_form_factor_available failed: %s",
+			                 u_str_xrt_result(xret));
+		}
+		if (!available) {
+			return oxr_error(log, XR_ERROR_FORM_FACTOR_UNAVAILABLE,
+			                 "request form factor %i is unavailable now", form_factor);
+		}
 	}
 
 	*out_selected = selected;
@@ -266,16 +275,26 @@ oxr_system_fill_in(
 	if (sys->xsysc != NULL) {
 		const struct xrt_system_compositor_info *info = &sys->xsysc->info;
 
-		for (uint32_t i = 0; i < info->view_config_count; i++) {
-			const struct xrt_view_config *view_config = &info->view_configs[i];
+		for (uint32_t i = 0; i < info->view_type_count; i++) {
+			const enum xrt_view_type view_type = info->view_types[i];
+
+			struct xrt_view_config view_config;
+			if (xrt_syscomp_get_view_config(sys->xsysc, view_type, &view_config) != XRT_SUCCESS) {
+				oxr_warn(log, "Getting view configuration failed for an expected reason.");
+				continue;
+			}
 
 			assert(sys->view_config_count < XRT_MAX_COMPOSITOR_VIEW_CONFIGS_COUNT);
 			fill_in_view_config_properties(                 //
 			    log,                                        //
 			    &sys->view_configs[sys->view_config_count], //
 			    info,                                       //
-			    view_config);                               //
+			    &view_config);                              //
 			sys->view_config_count++;
+		}
+
+		if (sys->view_config_count == 0) {
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Unexpected condition having no view configs");
 		}
 	} else {
 		// Headless path, view configs contain no views but still need blend modes and view types.
@@ -510,6 +529,18 @@ oxr_system_get_body_tracking_calibration_meta_support(struct oxr_logger *log, st
 	return body->supported.body_tracking_calibration;
 }
 
+bool
+oxr_system_get_body_tracking_fidelity_meta_support(struct oxr_logger *log, struct oxr_instance *inst)
+{
+	if (!oxr_system_get_body_tracking_fb_support(log, inst) &&
+	    !oxr_system_get_full_body_tracking_meta_support(log, inst)) {
+		return false;
+	}
+	struct oxr_system *sys = &inst->system;
+	const struct xrt_device *body = GET_STATIC_XDEV_BY_ROLE(sys, body);
+	return body->supported.body_tracking_fidelity;
+}
+
 XrResult
 oxr_system_get_properties(struct oxr_logger *log, struct oxr_system *sys, XrSystemProperties *properties)
 {
@@ -725,6 +756,20 @@ oxr_system_get_properties(struct oxr_logger *log, struct oxr_system *sys, XrSyst
 		    oxr_system_get_body_tracking_calibration_meta_support(log, sys->inst);
 	}
 #endif // OXR_HAVE_META_body_tracking_calibration
+
+#ifdef OXR_HAVE_META_body_tracking_fidelity
+	XrSystemPropertiesBodyTrackingFidelityMETA *body_tracking_fidelity_meta_props = NULL;
+	if (sys->inst->extensions.META_body_tracking_fidelity) {
+		body_tracking_fidelity_meta_props =
+		    OXR_GET_OUTPUT_FROM_CHAIN(properties, XR_TYPE_SYSTEM_PROPERTIES_BODY_TRACKING_FIDELITY_META,
+		                              XrSystemPropertiesBodyTrackingFidelityMETA);
+	}
+
+	if (body_tracking_fidelity_meta_props) {
+		body_tracking_fidelity_meta_props->supportsBodyTrackingFidelity =
+		    oxr_system_get_body_tracking_fidelity_meta_support(log, sys->inst);
+	}
+#endif // OXR_HAVE_META_body_tracking_fidelity
 
 	return XR_SUCCESS;
 }

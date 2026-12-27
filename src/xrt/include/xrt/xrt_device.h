@@ -291,6 +291,7 @@ struct xrt_device_supported
 	bool face_tracking_calibration_state;
 	bool body_tracking;
 	bool body_tracking_calibration;
+	bool body_tracking_fidelity;
 	bool battery_status;
 	bool brightness_control;
 	bool compositor_info;
@@ -489,6 +490,17 @@ struct xrt_device
 	xrt_result_t (*set_body_tracking_calibration_override_meta)(struct xrt_device *xdev, float new_body_height);
 
 	/*!
+	 * @brief XR_META_body_tracking_fidelity - body tracking extension for request changing the tracking fidelity
+	 *
+	 * @param[in] xdev              The body tracking device.
+	 * @param[in] new_fidelity      The new tracking fidelity mode.
+	 *
+	 * @see xrt_body_tracking_fidelity_meta
+	 */
+	xrt_result_t (*set_body_tracking_fidelity_meta)(struct xrt_device *xdev,
+	                                                enum xrt_body_tracking_fidelity_meta new_fidelity);
+
+	/*!
 	 * Set a output value.
 	 *
 	 * @param[in] xdev           The device.
@@ -666,10 +678,11 @@ struct xrt_device
 	 *
 	 * @param[in] xdev The device.
 	 * @param[in] form_factor Form factor to check.
-	 *
-	 * @return true if given form factor is available; otherwise false.
+	 * @param[out] out_available true if given form factor is available; otherwise false.
 	 */
-	bool (*is_form_factor_available)(struct xrt_device *xdev, enum xrt_form_factor form_factor);
+	xrt_result_t (*is_form_factor_available)(struct xrt_device *xdev,
+	                                         enum xrt_form_factor form_factor,
+	                                         bool *out_available);
 
 	/*!
 	 * @brief Get battery status information.
@@ -881,6 +894,22 @@ xrt_device_set_body_tracking_calibration_override_meta(struct xrt_device *xdev, 
 }
 
 /*!
+ * Helper function for @ref xrt_device::set_body_tracking_fidelity_meta.
+ *
+ * @copydoc xrt_device::set_body_tracking_fidelity_meta
+ *
+ * @public @memberof xrt_device
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_device_set_body_tracking_fidelity_meta(struct xrt_device *xdev, enum xrt_body_tracking_fidelity_meta new_fidelity)
+{
+	if (xdev->set_body_tracking_fidelity_meta == NULL) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+	return xdev->set_body_tracking_fidelity_meta(xdev, new_fidelity);
+}
+
+/*!
  * Helper function for @ref xrt_device::set_output.
  *
  * @copydoc xrt_device::set_output
@@ -1052,10 +1081,10 @@ xrt_device_ref_space_usage(struct xrt_device *xdev,
  *
  * @public @memberof xrt_device
  */
-XRT_NONNULL_ALL static inline bool
-xrt_device_is_form_factor_available(struct xrt_device *xdev, enum xrt_form_factor form_factor)
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_device_is_form_factor_available(struct xrt_device *xdev, enum xrt_form_factor form_factor, bool *out_available)
 {
-	return xdev->is_form_factor_available(xdev, form_factor);
+	return xdev->is_form_factor_available(xdev, form_factor, out_available);
 }
 
 /*!

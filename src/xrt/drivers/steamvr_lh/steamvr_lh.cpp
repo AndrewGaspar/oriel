@@ -1,4 +1,5 @@
 // Copyright 2023, Shawn Wallace
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -26,10 +27,10 @@
 #include "util/u_device.h"
 #include "util/u_misc.h"
 #include "util/u_device.h"
-#include "util/u_system_helpers.h"
 #include "vive/vive_bindings.h"
 #include "util/u_device.h"
 #include "xrt/xrt_config_arch.h"
+#include "xrt/xrt_system.h"
 
 #include "math/m_api.h"
 
@@ -237,10 +238,7 @@ Context::setup_hmd(const char *serial, vr::ITrackedDeviceServerDriver *driver)
 	vr::EVRInitError err = driver->Activate(0);
 	VERIFY(err == vr::VRInitError_None, std::to_string(err).c_str());
 
-	auto *display = static_cast<vr::IVRDisplayComponent *>(driver->GetComponent(vr::IVRDisplayComponent_Version3));
-	if (display == NULL) {
-		display = static_cast<vr::IVRDisplayComponent *>(driver->GetComponent(vr::IVRDisplayComponent_Version));
-	}
+	auto *display = static_cast<vr::IVRDisplayComponent *>(driver->GetComponent(vr::IVRDisplayComponent_Version));
 	VERIFY(display, "IVRDisplayComponent is null");
 #undef VERIFY
 
@@ -734,12 +732,44 @@ Context::UpdateSkeletonComponent(vr::VRInputComponentHandle_t ulComponent,
 
 	auto *device = skeleton_to_controller[ulComponent];
 	if (!device) {
-		CTX_ERR("Got unknown component handle %lu", ulComponent);
+		CTX_ERR("Got unknown component handle %" PRIu64, ulComponent);
 		return vr::VRInputError_InvalidHandle;
 	}
 
 	device->update_skeleton_transforms(std::span(pTransforms, unTransformCount));
 
+	return vr::VRInputError_None;
+}
+
+vr::EVRInputError
+Context::CreatePoseComponent(vr::PropertyContainerHandle_t ulContainer,
+                             const char *pchName,
+                             vr::VRInputComponentHandle_t *pHandle)
+{
+	return vr::VRInputError_None;
+}
+
+vr::EVRInputError
+Context::UpdatePoseComponent(vr::VRInputComponentHandle_t ulComponent,
+                             const vr::HmdMatrix34_t *pMatPoseOffset,
+                             double fTimeOffset)
+{
+	return vr::VRInputError_None;
+}
+
+vr::EVRInputError
+Context::CreateEyeTrackingComponent(vr::PropertyContainerHandle_t ulContainer,
+                                    const char *pchName,
+                                    vr::VRInputComponentHandle_t *pHandle)
+{
+	return vr::VRInputError_None;
+}
+
+vr::EVRInputError
+Context::UpdateEyeTrackingComponent(vr::VRInputComponentHandle_t ulComponent,
+                                    const vr::VREyeTrackingData_t *pEyeTrackingData,
+                                    double fTimeOffset)
+{
 	return vr::VRInputError_None;
 }
 
@@ -824,7 +854,8 @@ get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles)
 	bool update_gen = false;
 	int head, eyes, face, left, right, gamepad;
 
-	u_device_assign_xdev_roles(xsysd->xdevs, xsysd->xdev_count, &head, &eyes, &face, &left, &right, &gamepad);
+	u_device_assign_xdev_roles(xsysd->static_xdevs, xsysd->static_xdev_count, &head, &eyes, &face, &left, &right,
+	                           &gamepad);
 
 	if (left != out_roles->left || right != out_roles->right || gamepad != out_roles->gamepad) {
 		update_gen = true;
@@ -838,12 +869,12 @@ get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles)
 		out_roles->gamepad = gamepad;
 
 		if (left != XRT_DEVICE_ROLE_UNASSIGNED) {
-			auto *left_dev = static_cast<ControllerDevice *>(xsysd->xdevs[left]);
+			auto *left_dev = static_cast<ControllerDevice *>(xsysd->static_xdevs[left]);
 			left_dev->set_active_hand(XRT_HAND_LEFT);
 		}
 
 		if (right != XRT_DEVICE_ROLE_UNASSIGNED) {
-			auto *right_dev = static_cast<ControllerDevice *>(xsysd->xdevs[right]);
+			auto *right_dev = static_cast<ControllerDevice *>(xsysd->static_xdevs[right]);
 			right_dev->set_active_hand(XRT_HAND_RIGHT);
 		}
 	}
@@ -854,8 +885,8 @@ get_roles(struct xrt_system_devices *xsysd, struct xrt_system_roles *out_roles)
 void
 destroy(struct xrt_system_devices *xsysd)
 {
-	for (uint32_t i = 0; i < ARRAY_SIZE(xsysd->xdevs); i++) {
-		xrt_device_destroy(&xsysd->xdevs[i]);
+	for (uint32_t i = 0; i < ARRAY_SIZE(xsysd->static_xdevs); i++) {
+		xrt_device_destroy(&xsysd->static_xdevs[i]);
 	}
 
 	svrs->ctx.reset();
@@ -959,14 +990,14 @@ steamvr_lh_create_devices(struct xrt_prober *xp, struct xrt_system_devices **out
 		}
 
 		// Always have a head at index 0 and iterate dev count.
-		xsysd->xdevs[xsysd->xdev_count] = svrs->ctx->hmd;
-		xsysd->static_roles.head = xsysd->xdevs[xsysd->xdev_count++];
+		xsysd->static_xdevs[xsysd->static_xdev_count] = svrs->ctx->hmd;
+		xsysd->static_roles.head = xsysd->static_xdevs[xsysd->static_xdev_count++];
 	}
 
 	// Include the controllers
 	for (size_t i = 0; i < MAX_CONTROLLERS; i++) {
 		if (svrs->ctx->controller[i]) {
-			xsysd->xdevs[xsysd->xdev_count++] = svrs->ctx->controller[i];
+			xsysd->static_xdevs[xsysd->static_xdev_count++] = svrs->ctx->controller[i];
 		}
 	}
 

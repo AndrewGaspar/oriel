@@ -273,11 +273,11 @@ struct TrackerSlam
 	struct vit_tracker_extension_set exts; //!< VIT tracker supported extensions
 	struct vit_tracker *tracker;           //!< Pointer to the tracker created by the loaded VIT system;
 
-	struct xrt_slam_sinks sinks = {};                            //!< Pointers to the sinks below
-	struct xrt_frame_sink cam_sinks[XRT_TRACKING_MAX_SLAM_CAMS]; //!< Sends camera frames to the SLAM system
-	struct xrt_imu_sink imu_sink = {};                           //!< Sends imu samples to the SLAM system
-	struct xrt_pose_sink gt_sink = {};                           //!< Register groundtruth trajectory for stats
-	struct xrt_hand_masks_sink hand_masks_sink = {};             //!< Register latest masks to ignore
+	struct xrt_slam_sinks sinks = {};                       //!< Pointers to the sinks below
+	struct xrt_frame_sink cam_sinks[XRT_TRACKING_MAX_CAMS]; //!< Sends camera frames to the SLAM system
+	struct xrt_imu_sink imu_sink = {};                      //!< Sends imu samples to the SLAM system
+	struct xrt_pose_sink gt_sink = {};                      //!< Register groundtruth trajectory for stats
+	struct xrt_hand_masks_sink hand_masks_sink = {};        //!< Register latest masks to ignore
 
 	bool submit;        //!< Whether to submit data pushed to sinks to the SLAM tracker
 	uint32_t cam_count; //!< Number of cameras used for tracking
@@ -878,14 +878,17 @@ predict_pose(TrackerSlam &t, timepoint_ns when_ns, struct xrt_space_relation *ou
 	if (t.pred_type == SLAM_PRED_DEAD_RECKONING) {
 		os_mutex_lock(&t.lock_ff);
 
-		t_apply_dead_reckoning(    //
-		    t.gyro_ff,             //
-		    t.accel_ff,            //
-		    &t.gravity_correction, //
-		    when_ns,               //
-		    &rel,                  //
-		    (int64_t)rel_ts,       //
-		    out_relation);         //
+		if (!t_apply_dead_reckoning(   //
+		        t.gyro_ff,             //
+		        t.accel_ff,            //
+		        &t.gravity_correction, //
+		        when_ns,               //
+		        &rel,                  //
+		        (int64_t)rel_ts,       //
+		        out_relation)) {
+			SLAM_ERROR("Failed to apply dead reckoning prediction. Did we stop getting SLAM poses?");
+			*out_relation = rel;
+		}
 
 		os_mutex_unlock(&t.lock_ff);
 		return;
@@ -1375,8 +1378,8 @@ DEFINE_RECEIVE_CAM(2)
 DEFINE_RECEIVE_CAM(3)
 DEFINE_RECEIVE_CAM(4)
 
-//! Define a function for each XRT_TRACKING_MAX_SLAM_CAMS and reference it in this array
-void (*t_slam_receive_cam[XRT_TRACKING_MAX_SLAM_CAMS])(xrt_frame_sink *, xrt_frame *) = {
+//! Define a function for each XRT_TRACKING_MAX_CAMS and reference it in this array
+void (*t_slam_receive_cam[XRT_TRACKING_MAX_CAMS])(xrt_frame_sink *, xrt_frame *) = {
     t_slam_receive_cam0, //
     t_slam_receive_cam1, //
     t_slam_receive_cam2, //
@@ -1607,7 +1610,7 @@ t_slam_create(struct xrt_frame_context *xfctx,
 
 	SLAM_ASSERT(t_slam_receive_cam[ARRAY_SIZE(t_slam_receive_cam) - 1] != nullptr, "See `cam_sink_push` docs");
 	t.sinks.cam_count = config->cam_count;
-	for (int i = 0; i < XRT_TRACKING_MAX_SLAM_CAMS; i++) {
+	for (int i = 0; i < XRT_TRACKING_MAX_CAMS; i++) {
 		t.cam_sinks[i].push_frame = t_slam_receive_cam[i];
 		t.sinks.cams[i] = &t.cam_sinks[i];
 	}

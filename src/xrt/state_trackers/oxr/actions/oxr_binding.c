@@ -15,18 +15,20 @@
 #include "oxr_subaction.h"
 #include "oxr_generated_bindings.h"
 #include "oxr_dpad_state.h"
+#include "oxr_session_action_context.h"
 #include "oxr_interaction_profile_array.h"
 
 #include "../oxr_objects.h"
 #include "../oxr_logger.h"
 #include "../oxr_two_call.h"
 
-
 #include <stdio.h>
 
 
 static bool
-get_subaction_path_from_path(struct oxr_path_store *store, XrPath path, enum oxr_subaction_path *out_subaction_path)
+get_subaction_path_from_path(const struct oxr_path_store *store,
+                             XrPath path,
+                             enum oxr_subaction_path *out_subaction_path)
 {
 	const char *str = NULL;
 	size_t length = 0;
@@ -352,11 +354,12 @@ get_subaction_path_str(enum oxr_subaction_path subaction_path)
 }
 
 static XrPath
-get_interaction_bound_to_sub_path(struct oxr_session *sess, enum oxr_subaction_path subaction_path)
+get_interaction_bound_to_sub_path(const struct oxr_session_action_context *action_context,
+                                  enum oxr_subaction_path subaction_path)
 {
 	switch (subaction_path) {
 #define OXR_PATH_MEMBER(lower, CAP, _)                                                                                 \
-	case OXR_SUB_ACTION_PATH_##CAP: return sess->lower;
+	case OXR_SUB_ACTION_PATH_##CAP: return action_context->lower;
 
 		OXR_FOR_EACH_VALID_SUBACTION_PATH_DETAILED(OXR_PATH_MEMBER)
 #undef OXR_PATH_MEMBER
@@ -365,36 +368,20 @@ get_interaction_bound_to_sub_path(struct oxr_session *sess, enum oxr_subaction_p
 }
 
 static const char *
-get_identifier_str_in_profile(struct oxr_logger *log,
-                              struct oxr_instance *inst,
-                              XrPath path,
-                              struct oxr_interaction_profile *oip)
+get_identifier_localized_name(XrPath path, const struct oxr_interaction_profile *profile)
 {
-	const char *str = NULL;
-	size_t length = 0;
-	XrResult ret;
-
-	ret = oxr_path_get_string(log, inst, path, &str, &length);
-	if (ret != XR_SUCCESS) {
-		return NULL;
-	}
-
-	for (size_t i = 0; i < oip->binding_count; i++) {
-		struct oxr_binding *binding = &oip->bindings[i];
+	for (size_t i = 0; i < profile->binding_count; i++) {
+		const struct oxr_binding *binding = &profile->bindings[i];
 
 		for (size_t k = 0; k < binding->path_count; k++) {
-			if (binding->paths[k] != path) {
-				continue;
+			if (binding->paths[k] == path) {
+				return binding->localized_name;
 			}
-			str = binding->localized_name;
-			i = oip->binding_count; // Break the outer loop as well.
-			break;
 		}
 	}
 
-	return str;
+	return NULL;
 }
-
 
 
 /*
@@ -570,19 +557,20 @@ oxr_binding_find_bindings_from_act_key(struct oxr_logger *log,
 
 XrResult
 oxr_action_suggest_interaction_profile_bindings(struct oxr_logger *log,
-                                                struct oxr_instance *inst,
+                                                struct oxr_path_store *store,
+                                                const struct oxr_instance_path_cache *cache,
+                                                struct oxr_instance_action_context *inst_context,
                                                 const XrInteractionProfileSuggestedBinding *suggestedBindings,
                                                 struct oxr_dpad_state *dpad_state)
 {
-	struct oxr_instance_action_context *inst_context = &inst->action_context;
 	struct oxr_interaction_profile *p = NULL;
 
 	// Path already validated.
 	XrPath path = suggestedBindings->interactionProfile;
 	interaction_profile_find_or_create_in_instance( //
 	    log,                                        //
-	    &inst->path_store,                          //
-	    &inst->path_cache,                          //
+	    store,                                      //
+	    cache,                                      //
 	    inst_context,                               //
 	    path,                                       //
 	    &p);                                        //
@@ -607,7 +595,7 @@ oxr_action_suggest_interaction_profile_bindings(struct oxr_logger *log,
 		struct oxr_action *act = XRT_CAST_OXR_HANDLE_TO_PTR(struct oxr_action *, s->action);
 
 		add_act_key_to_matching_bindings( //
-		    &inst->path_store,            //
+		    store,                        //
 		    bindings,                     //
 		    binding_count,                //
 		    s->binding,                   //
@@ -622,20 +610,16 @@ out:
 
 XrResult
 oxr_action_get_current_interaction_profile(struct oxr_logger *log,
-                                           struct oxr_session *sess,
+                                           const struct oxr_instance_path_cache *cache,
+                                           const struct oxr_session_action_context *action_context,
                                            XrPath topLevelUserPath,
                                            XrInteractionProfileState *interactionProfile)
 {
-	struct oxr_instance *inst = sess->sys->inst;
+	// Action sets attachment is checked in the API function.
 
-	if (sess->act_set_attachments == NULL) {
-		return oxr_error(log, XR_ERROR_ACTIONSET_NOT_ATTACHED,
-		                 "xrAttachSessionActionSets has not been "
-		                 "called on this session.");
-	}
 #define IDENTIFY_TOP_LEVEL_PATH(X)                                                                                     \
-	if (topLevelUserPath == inst->path_cache.X) {                                                                  \
-		interactionProfile->interactionProfile = sess->X;                                                      \
+	if (topLevelUserPath == cache->X) {                                                                            \
+		interactionProfile->interactionProfile = action_context->X;                                            \
 	} else
 
 	OXR_FOR_EACH_VALID_SUBACTION_PATH(IDENTIFY_TOP_LEVEL_PATH)
@@ -649,7 +633,8 @@ oxr_action_get_current_interaction_profile(struct oxr_logger *log,
 
 XrResult
 oxr_action_get_input_source_localized_name(struct oxr_logger *log,
-                                           struct oxr_session *sess,
+                                           const struct oxr_path_store *store,
+                                           const struct oxr_session_action_context *action_context,
                                            const XrInputSourceLocalizedNameGetInfo *getInfo,
                                            uint32_t bufferCapacityInput,
                                            uint32_t *bufferCountOutput,
@@ -658,7 +643,6 @@ oxr_action_get_input_source_localized_name(struct oxr_logger *log,
 	char temp[1024] = {0};
 	ssize_t current = 0;
 	enum oxr_subaction_path subaction_path = 0;
-	struct oxr_path_store *store = &sess->sys->inst->path_store;
 
 	if (!get_subaction_path_from_path(store, getInfo->sourcePath, &subaction_path)) {
 		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE,
@@ -667,7 +651,7 @@ oxr_action_get_input_source_localized_name(struct oxr_logger *log,
 	}
 
 	// Get the interaction profile bound to this subaction_path.
-	XrPath path = get_interaction_bound_to_sub_path(sess, subaction_path);
+	XrPath path = get_interaction_bound_to_sub_path(action_context, subaction_path);
 	if (path == XR_NULL_PATH) {
 		return oxr_error(log, XR_ERROR_VALIDATION_FAILURE,
 		                 "(getInfo->sourcePath) no interaction profile "
@@ -677,7 +661,7 @@ oxr_action_get_input_source_localized_name(struct oxr_logger *log,
 	// Find the interaction profile.
 	struct oxr_interaction_profile *oip = NULL;
 	//! @todo: If we ever rebind a profile that has not been suggested by the client, it will not be found.
-	oxr_interaction_profile_array_find_by_path(&sess->profiles_on_attachment, path, &oip);
+	oxr_interaction_profile_array_find_by_path(&action_context->profiles_on_attachment, path, &oip);
 	if (oip == NULL) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "no interaction profile found");
 	}
@@ -694,17 +678,20 @@ oxr_action_get_input_source_localized_name(struct oxr_logger *log,
 
 	//! @todo This implementation is very very very inelegant.
 	if ((getInfo->whichComponents & XR_INPUT_SOURCE_LOCALIZED_NAME_COMPONENT_BIT) != 0) {
+		const char *localized_name = get_identifier_localized_name(getInfo->sourcePath, oip);
+		if (localized_name == NULL) {
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "couldn't get identifier localized name");
+		}
+
 		/*
 		 * The preceding enum is misnamed: it should be called identifier
 		 * instead of component. But, this is a spec bug.
 		 */
-		add_string(temp, sizeof(temp), &current,
-		           get_identifier_str_in_profile(log, sess->sys->inst, getInfo->sourcePath, oip));
+		add_string(temp, sizeof(temp), &current, localized_name);
 	}
 
 	// Include the null character.
 	current += 1;
 
-	OXR_TWO_CALL_HELPER(log, bufferCapacityInput, bufferCountOutput, buffer, (size_t)current, temp,
-	                    oxr_session_success_result(sess));
+	OXR_TWO_CALL_HELPER(log, bufferCapacityInput, bufferCountOutput, buffer, (size_t)current, temp, XR_SUCCESS);
 }

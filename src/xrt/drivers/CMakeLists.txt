@@ -30,6 +30,19 @@ if(XRT_BUILD_DRIVER_BLUBUR_S1)
 	list(APPEND ENABLED_DRIVERS blubur_s1)
 endif()
 
+if(XRT_BUILD_DRIVER_CONTACTGLOVE)
+	add_library(
+		drv_contactglove STATIC
+		contactglove/contactglove.c
+		contactglove/contactglove.h
+		contactglove/contactglove_interface.h
+		contactglove/contactglove_protocol.h
+		contactglove/contactglove_prober.c
+		)
+	target_link_libraries(drv_contactglove PRIVATE xrt-interfaces aux_util aux_os)
+	list(APPEND ENABLED_DRIVERS contactglove)
+endif()
+
 if(XRT_BUILD_DRIVER_DAYDREAM)
 	add_library(
 		drv_daydream STATIC daydream/daydream_device.c daydream/daydream_device.h
@@ -239,8 +252,19 @@ if(XRT_BUILD_DRIVER_PSMV)
 endif()
 
 if(XRT_BUILD_DRIVER_PSSENSE)
-	add_library(drv_pssense STATIC pssense/pssense_driver.c pssense/pssense_interface.h)
-	target_link_libraries(drv_pssense PRIVATE aux_os aux_util)
+	add_library(
+		drv_pssense STATIC pssense/pssense_driver.c pssense/pssense_interface.h
+				   pssense/pssense_protocol.h pssense/pssense_led_model.h
+		)
+	target_link_libraries(
+		drv_pssense
+		PRIVATE
+			xrt-interfaces
+			tracking-includes
+			aux_os
+			aux_util
+			constellation
+		)
 	list(APPEND ENABLED_DRIVERS pssense)
 endif()
 
@@ -347,13 +371,47 @@ if(XRT_BUILD_DRIVER_RIFT)
 		drv_rift
 		PRIVATE
 			xrt-interfaces
+			tracking-includes
 			aux_util
 			aux_util_sink
 			aux_math
+			base
+			constellation
 			xrt-external-cjson
 			xrt-external-tinyceres
 		)
 	list(APPEND ENABLED_HEADSET_DRIVERS rift)
+endif()
+
+if(XRT_BUILD_DRIVER_RIFT_SENSOR)
+	add_library(
+		drv_rift_sensor STATIC
+		rift_sensor/ar0134.c
+		rift_sensor/ar0134.h
+		rift_sensor/esp570.c
+		rift_sensor/esp570.h
+		rift_sensor/esp770u.c
+		rift_sensor/esp770u.h
+		rift_sensor/mt9v034.c
+		rift_sensor/mt9v034.h
+		rift_sensor/rift_sensor_interface.h
+		rift_sensor/rift_sensor_internal.h
+		rift_sensor/rift_sensor.c
+		)
+	target_include_directories(drv_rift_sensor SYSTEM PRIVATE)
+	target_link_libraries(
+		drv_rift_sensor
+		PRIVATE
+			xrt-interfaces
+			tracking-includes
+			aux_util
+			aux_util_sink
+			aux_math
+			drv_includes
+			drv_uvc
+			${LIBUSB1_LIBRARIES}
+		)
+	target_include_directories(drv_rift_sensor PUBLIC ${LIBUSB1_INCLUDE_DIRS})
 endif()
 
 if(XRT_BUILD_DRIVER_RIFT_S)
@@ -446,6 +504,7 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 		drv_ht
 		PRIVATE
 			xrt-interfaces
+			tracking-includes
 			aux_os
 			aux_util
 			aux_math
@@ -601,6 +660,7 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE OR XRT_BUILD_DRIVER_SURVIVE)
 			aux_util
 			aux_math
 			aux_vive
+			aux_htc
 			xrt-external-cjson
 		)
 endif()

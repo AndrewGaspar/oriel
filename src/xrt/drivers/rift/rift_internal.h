@@ -18,11 +18,15 @@
 #include "math/m_api.h"
 #include "math/m_mathinclude.h"
 #include "math/m_clock_tracking.h"
+#include "math/m_filter_fifo.h"
 
 #include "tracking/t_imu.h"
+#include "tracking/t_constellation.h"
 
 #include "os/os_hid.h"
 #include "os/os_threading.h"
+
+#include "b_timing_source.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -236,6 +240,70 @@ struct rift_lens_distortion_report
 };
 
 SIZE_ASSERT(struct rift_lens_distortion_report, 9 + sizeof(struct rift_catmull_rom_distortion_report_data));
+
+enum rift_position_calibration_version
+{
+	// no data stored
+	RIFT_POSITION_CALIBRATION_VERSION_NONE = 0,
+	// hard-coded default positions
+	RIFT_POSITION_CALIBRATION_VERSION_DEFAULT = 1,
+	// factory calibrated
+	RIFT_POSITION_CALIBRATION_VERSION_FACTORY = 2,
+	// user calibrated
+	RIFT_POSITION_CALIBRATION_VERSION_USER = 3,
+};
+
+enum rift_position_calibration_type
+{
+	RIFT_POSITION_CALIBRATION_TYPE_LED = 0,
+	RIFT_POSITION_CALIBRATION_TYPE_INERTIAL_SENSOR = 1,
+};
+
+struct rift_position_calibration_report
+{
+	uint16_t command_id;
+	// the version/type of calibration, see rift_position_calibration_version
+	uint8_t version;
+	// the x/y/z position of the object, this is a signed integer in micrometers, position is relative to the center
+	// of the emitter plane of the display at nominal focus.
+	int32_t position[3];
+	// the x/y/z axis normal of the object, this is a signed integer in micrometers, normal is relative to the
+	// position
+	int16_t normal[3];
+	// rotation around the normal, in units of 10^-4 radians
+	uint16_t rotation;
+	// the current position in the array of LEDs, increments on reads, gets set to the value on writes
+	uint16_t position_index;
+	// read-only value of the number of LEDs
+	uint16_t position_count;
+	// the type of the object being described, see rift_position_calibration_type
+	uint16_t position_type;
+};
+
+SIZE_ASSERT(struct rift_position_calibration_report, 29);
+
+enum rift_custom_pattern_state
+{
+	RIFT_CUSTOM_PATTERN_STAT_OFF = 0,
+	RIFT_CUSTOM_PATTERN_STAT_LOW = 1,
+	RIFT_CUSTOM_PATTERN_STAT_HIGH = 3,
+};
+
+struct rift_custom_pattern_report
+{
+	uint16_t command_id;
+	// the length of the sequence that each LED goes through
+	uint8_t sequence_length;
+	// the sequence the specific LED goes through, 2 bits per state, 0 (off), 1 (low), and 3 (high), ordered from
+	// LSB to MSB
+	uint32_t sequence;
+	// the current LED being described, increments on reads, gets set to the value on writes
+	uint16_t led_index;
+	// the number of tracking LEDs present on the device
+	uint16_t led_count;
+};
+
+SIZE_ASSERT(struct rift_custom_pattern_report, 11);
 
 struct rift_dk2_keepalive_mux_report
 {
@@ -506,6 +574,43 @@ struct rift_radio_report
 	uint16_t command_id;
 	struct rift_radio_report_message messages[2];
 };
+
+enum rift_tracking_flags
+{
+	// enable the tracking LED exposure and updating
+	RIFT_TRACKING_ENABLE = 1 << 0,
+	// automatically increment the pattern index after each exposure
+	RIFT_TRACKING_AUTO_INCREMENT = 1 << 1,
+	// modulate the tracking LEDs at 85kHz to allow wireless sync, defaults to on
+	RIFT_TRACKING_USE_CARRIER = 1 << 2,
+	// trigger LED exposure using a rising edge of GPIO1, else triggered on a timer
+	RIFT_TRACKING_SYNC_INPUT = 1 << 3,
+	// trigger LED exposure on each vsync rather than an internal or external timer
+	RIFT_TRACKING_VSYNC_LOCK = 1 << 4,
+	// use the custom pattern given to the headset
+	RIFT_TRACKING_CUSTOM_PATTERN = 1 << 5,
+};
+
+struct rift_tracking_report
+{
+	uint16_t command_id;
+	// the index of the current pattern being flashed, pattern 255 is reserved for "all high"
+	uint8_t pattern_idx;
+	// the enabled tracking flags, see rift_tracking_flags
+	uint16_t flags;
+	// the amount of time to enable the LEDs for during an exposure, sync output also follows this length, cannot be
+	// longer than frame_interval, and has a minimum of 10 microseconds
+	uint16_t exposure_length;
+	// when SYNCINPUT and VSYNC_LOCK are false, the tracking LEDs are exposed on the interval set here, in
+	// microseconds
+	uint16_t frame_interval;
+	// when VSYNC_LOCK is true, this gives a fixed microsecond offset from the vsync to when the LEDs are triggered
+	uint16_t vsync_offset;
+	// the duty cycle of the 85kHz modulation, defaults to 128, resulting in a 50% duty cycle
+	uint8_t duty_cycle;
+};
+
+SIZE_ASSERT(struct rift_tracking_report, 12);
 
 #pragma pack(pop)
 
@@ -783,6 +888,8 @@ union rift_radio_command_data {
  * A rift HMD device.
  *
  * @implements xrt_device
+ * @implements t_constellation_tracker_device
+ * @implements t_constellation_tracker_tracking_source
  */
 struct rift_hmd
 {
@@ -793,14 +900,25 @@ struct rift_hmd
 	// has built-in mutex so thread safe
 	struct m_relation_history *relation_hist;
 
+	bool use_constellation_poses;
+
 	struct os_hid_device *hmd_dev;
 	struct os_hid_device *radio_dev;
 
 	struct os_thread_helper sensor_thread;
-	bool processed_sample_packet;
+
 	uint32_t last_remote_sample_time_us;
 	timepoint_ns last_remote_sample_time_ns;
 	timepoint_ns last_sample_local_timestamp_ns;
+
+	uint32_t last_remote_exposure_time_us;
+	//! The time of the last exposure in remote time, only accessed from the sensor thread, not locked.
+	timepoint_ns last_remote_exposure_time_ns;
+	//! The time of the last exposure, locked by sensor_thread.
+	timepoint_ns last_local_exposure_time_ns;
+	//! A total counter for how many exposures have occurred
+	uint32_t exposure_counter;
+	uint16_t last_tracking_count;
 
 	struct m_imu_3dof fusion;
 	struct m_clock_windowed_skew_tracker *clock_tracker;
@@ -809,6 +927,10 @@ struct rift_hmd
 	enum rift_variant variant;
 	struct rift_config_report config;
 	struct rift_display_info_report display_info;
+
+	struct b_timing_source *timing_source;
+
+	struct rift_tracking_report tracking;
 
 	const struct rift_lens_distortion *lens_distortions;
 	uint16_t num_lens_distortions;
@@ -830,6 +952,22 @@ struct rift_hmd
 	int device_count;
 	int added_devices;
 	struct xrt_device *devices[4]; // left touch, right touch, tracked object, remote
+
+	struct t_constellation_tracker *constellation_tracker;
+	struct t_constellation_tracker_device constellation_device;
+	struct t_constellation_tracker_tracking_source constellation_tracking_source;
+	t_constellation_device_id_t constellation_device_id;
+
+	struct m_ff_vec3_f32 *gyro_ff;
+	struct m_ff_vec3_f32 *accel_ff;
+	struct m_relation_history *raw_constellation_relation_hist;
+	timepoint_ns last_ff_timestamp_ns;
+	struct m_ff_f64 *gravity_correction;
+	timepoint_ns latest_constellation_ts;
+
+	struct t_constellation_tracker_led_model led_model;
+	struct xrt_pose T_imu_device;
+	struct xrt_pose T_device_imu;
 
 	//! Generic state for the radio state machine
 	struct

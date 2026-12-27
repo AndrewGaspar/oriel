@@ -402,6 +402,19 @@ struct xrt_colour_rgb_f32
 };
 
 /*!
+ * A 3 element HSV colour with floating point channels.
+ * All values are in [0, 1] range, with hue wrapping at 1.
+ *
+ * @ingroup xrt_iface math
+ */
+struct xrt_colour_hsv_f32
+{
+	float h;
+	float s;
+	float v;
+};
+
+/*!
  * A 4 element colour with floating point channels.
  *
  * @ingroup xrt_iface math
@@ -761,6 +774,8 @@ enum xrt_device_name
 	XRT_DEVICE_BLUBUR_S1,
 	XRT_DEVICE_PSVR2,
 	XRT_DEVICE_FLIPVR,
+	XRT_DEVICE_CONTACTGLOVE2,
+	XRT_DEVICE_CONTACTGLOVE2_WITH_MAGNETRA2,
 
 	// Other misc stuff.
 	XRT_DEVICE_HAND_TRACKER,
@@ -1392,6 +1407,21 @@ enum xrt_input_name
 	XRT_INPUT_MX_INK_DOCKED                                     = XRT_INPUT_NAME(0x1408, BOOLEAN),
 	XRT_INPUT_MX_INK_TIP_FORCE                                  = XRT_INPUT_NAME(0x1409, VEC1_ZERO_TO_ONE),
 	XRT_INPUT_MX_INK_TIP_POSE                                   = XRT_INPUT_NAME(0x140A, POSE),
+
+	XRT_INPUT_MAGNETRA2_A_CLICK                                 = XRT_INPUT_NAME(0X1500, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_B_CLICK                                 = XRT_INPUT_NAME(0X1501, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_X_CLICK                                 = XRT_INPUT_NAME(0X1502, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_Y_CLICK                                 = XRT_INPUT_NAME(0X1503, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_SYSTEM_CLICK                            = XRT_INPUT_NAME(0X1504, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_PAIRING_CLICK                           = XRT_INPUT_NAME(0X1505, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_TRIGGER_VALUE                           = XRT_INPUT_NAME(0X1506, VEC1_ZERO_TO_ONE),
+	XRT_INPUT_MAGNETRA2_TRIGGER_CLICK                           = XRT_INPUT_NAME(0X1507, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_SQUEEZE_VALUE                           = XRT_INPUT_NAME(0X1508, VEC1_ZERO_TO_ONE),
+	XRT_INPUT_MAGNETRA2_THUMBSTICK                              = XRT_INPUT_NAME(0X1509, VEC2_MINUS_ONE_TO_ONE),
+	XRT_INPUT_MAGNETRA2_THUMBSTICK_CLICK                        = XRT_INPUT_NAME(0X150A, BOOLEAN),
+	XRT_INPUT_MAGNETRA2_GRIP_POSE                               = XRT_INPUT_NAME(0X150B, POSE),
+	XRT_INPUT_MAGNETRA2_AIM_POSE                                = XRT_INPUT_NAME(0X150C, POSE),
+
 	// clang-format on
 };
 
@@ -1627,6 +1657,9 @@ enum xrt_output_name
 
 	// XR_KHR_generic_controller
 	XRT_OUTPUT_NAME_GENERIC_VIBRATION                           = XRT_OUTPUT_NAME(0x0B00, VIBRATION),
+
+	XRT_OUTPUT_NAME_CONTACTGLOVE2_HAPTIC                        = XRT_OUTPUT_NAME(0x0C00, VIBRATION),
+
 	// clang-format on
 	// Make sure to add a trailing comma to any new entries.
 };
@@ -2130,6 +2163,13 @@ enum xrt_body_tracking_calibration_state_meta
 	XRT_BODY_TRACKING_CALIBRATION_STATE_INVALID_META = 3,
 };
 
+/// @addtogroup XR_META_body_tracking_fidelity
+enum xrt_body_tracking_fidelity_meta
+{
+	XRT_BODY_TRACKING_FIDELITY_LOW_META = 1,
+	XRT_BODY_TRACKING_FIDELITY_HIGH_META = 2,
+};
+
 /// @addtogroup XR_FB_body_tracking
 struct xrt_body_skeleton_joint_fb
 {
@@ -2178,6 +2218,9 @@ struct xrt_base_body_joint_set_meta
 	{
 		// Requires XR_META_body_tracking_calibration, @ref xrt_device_supported::body_tracking_calibration
 		enum xrt_body_tracking_calibration_state_meta calibration_status;
+
+		// Requires XR_META_body_tracking_fidelity, @ref xrt_device_supported::body_tracking_fidelity
+		enum xrt_body_tracking_fidelity_meta fidelity_status;
 	} exts;
 };
 

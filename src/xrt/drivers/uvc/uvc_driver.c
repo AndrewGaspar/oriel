@@ -56,7 +56,19 @@ uvc_fs(struct xrt_fs *xfs)
 }
 
 static void
-uvc_stream_release_frame(struct xrt_frame *frame);
+uvc_stream_release_frame(struct xrt_frame *frame)
+{
+	struct uvc_fs *stream = (struct uvc_fs *)frame->owner;
+
+	assert(frame->owner == stream);
+	assert(stream->num_free_frames < stream->num_alloced_frames);
+	// assert(frame->data_block_size == stream->frame_size);
+
+	// Put the frame back on the free queue
+	os_mutex_lock(&stream->frames_lock);
+	stream->free_frames[stream->num_free_frames++] = frame;
+	os_mutex_unlock(&stream->frames_lock);
+}
 
 int
 uvc_set_cur(libusb_device_handle *dev,
@@ -66,7 +78,7 @@ uvc_set_cur(libusb_device_handle *dev,
             void *data,
             uint16_t data_length)
 {
-	uint8_t bmRequestType = LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE;
+	uint8_t bmRequestType = (uint8_t)LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE;
 	uint8_t bRequest = SET_CUR;
 	uint16_t wValue = selector << 8;
 	uint16_t wIndex = entity << 8 | usb_interface;
@@ -104,7 +116,7 @@ uvc_get_cur(libusb_device_handle *dev,
 	return ret;
 }
 
-void
+static void
 process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 {
 	struct uvc_payload_header *h = (struct uvc_payload_header *)payload;
@@ -151,7 +163,7 @@ process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 		// Skip this warning for JPEG, where we only output when we see the frame change:
 		if (stream->frame_collected != 0 && pts != stream->cur_pts &&
 		    stream->parameters.format != XRT_FORMAT_MJPEG) {
-			UVC_WARN(stream, "UVC PTS changed in-frame at %lu bytes. Lost %u hz", stream->frame_collected,
+			UVC_WARN(stream, "UVC PTS changed in-frame at %zu bytes. Lost %u hz", stream->frame_collected,
 			         (pts - stream->cur_pts) * 1000);
 			stream->cur_pts = pts;
 		}
@@ -165,7 +177,7 @@ process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 	// starting a new frame
 	if (frame_id != stream->frame_id) {
 		if (stream->frame_collected > 0) {
-			UVC_WARN(stream, "UVC Dropping short frame: %lu < %lu (%ld lost)", stream->frame_collected,
+			UVC_WARN(stream, "UVC Dropping short frame: %zu < %zu (%zd lost)", stream->frame_collected,
 			         stream->frame_size, stream->frame_size - stream->frame_collected);
 		}
 
@@ -240,7 +252,7 @@ process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 	}
 
 	if (stream->frame_collected + payload_len > stream->frame_size) {
-		UVC_ERROR(stream, "UVC frame buffer overflow: %lu + %lu > %lu", stream->frame_collected, payload_len,
+		UVC_ERROR(stream, "UVC frame buffer overflow: %zu + %zu > %zu", stream->frame_collected, payload_len,
 		          stream->frame_size);
 		return;
 	}
@@ -369,30 +381,42 @@ uvc_fs_is_running(struct xrt_fs *xfs)
 	return fs->is_running;
 }
 
-bool
+static bool
 uvc_fs_stream_stop(struct xrt_fs *xfs)
 {
 	int ret;
 	struct uvc_fs *stream = uvc_fs(xfs);
+
+	stream->is_running = false;
+
+	for (size_t i = 0; i < stream->num_transfers; i++) {
+		if (stream->transfer[i] != NULL) {
+			libusb_cancel_transfer(stream->transfer[i]);
+		}
+	}
+
+	// Wait for active transfers to finish
+	int attempts = 0;
+	while (stream->active_transfers > 0 && attempts < 50) {
+		ret = libusb_handle_events_timeout_completed(stream->usb_ctx,
+		                                             &(struct timeval){.tv_sec = 0, .tv_usec = 100000}, NULL);
+
+		if (ret < 0 && ret != LIBUSB_ERROR_INTERRUPTED) {
+			UVC_ERROR(stream, "libusb_handle_events failed: %d", ret);
+			break;
+		}
+		attempts++;
+	}
+
+	if (stream->active_transfers > 0) {
+		UVC_WARN(stream, "Timed out waiting for %zu USB transfers to complete", stream->active_transfers);
+	}
 
 	ret = libusb_set_interface_alt_setting(stream->devh, 1, 0);
 	if (ret) {
 		UVC_WARN(stream, "Failed to clear USB alt setting to 0 for sensor errno %d (%s)", errno,
 		         strerror(errno));
 	}
-
-	stream->is_running = false;
-	libusb_lock_event_waiters(stream->usb_ctx);
-
-	// Wait for active transfers to finish
-	while (stream->active_transfers > 0) {
-		ret = libusb_wait_for_event(stream->usb_ctx, NULL);
-
-		if (ret) {
-			break;
-		}
-	}
-	libusb_unlock_event_waiters(stream->usb_ctx);
 
 	// Free frames
 	for (size_t i = 0; i < stream->num_alloced_frames; i++) {
@@ -405,7 +429,7 @@ uvc_fs_stream_stop(struct xrt_fs *xfs)
 	return true;
 }
 
-bool
+static bool
 uvc_fs_stream_start(struct xrt_fs *xfs,
                     struct xrt_frame_sink *xs,
                     enum xrt_fs_capture_type capture_type,
@@ -679,19 +703,4 @@ uvc_fs_destroy(struct xrt_fs *xfs)
 	os_mutex_destroy(&stream->frames_lock);
 
 	return 0;
-}
-
-static void
-uvc_stream_release_frame(struct xrt_frame *frame)
-{
-	struct uvc_fs *stream = (struct uvc_fs *)frame->owner;
-
-	assert(frame->owner == stream);
-	assert(stream->num_free_frames < stream->num_alloced_frames);
-	// assert(frame->data_block_size == stream->frame_size);
-
-	// Put the frame back on the free queue
-	os_mutex_lock(&stream->frames_lock);
-	stream->free_frames[stream->num_free_frames++] = frame;
-	os_mutex_unlock(&stream->frames_lock);
 }

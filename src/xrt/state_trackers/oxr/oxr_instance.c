@@ -14,12 +14,12 @@
 #include "xrt/xrt_instance.h"
 
 #include "math/m_mathinclude.h"
+
 #include "util/u_var.h"
 #include "util/u_time.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
 #include "util/u_git_tag.h"
-#include "util/u_builders.h"
 
 #ifdef XRT_FEATURE_CLIENT_DEBUG_GUI
 #include "util/u_debug_gui.h"
@@ -31,7 +31,7 @@
 
 #include "oxr_objects.h"
 #include "oxr_logger.h"
-#include "oxr_handle.h"
+#include "oxr_handle_base.h"
 #include "oxr_extension_support.h"
 #include "oxr_chain.h"
 #include "oxr_roles.h"
@@ -81,7 +81,10 @@ oxr_instance_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 
 	u_var_remove_root((void *)inst);
 
-	oxr_instance_action_context_fini(&inst->action_context);
+	if (inst->action_context != NULL) {
+		oxr_refcounted_unref(&inst->action_context->base);
+		inst->action_context = NULL;
+	}
 
 	// Maybe a no-op, needs to happen before path_store if not.
 	oxr_instance_path_cache_fini(&inst->path_cache);
@@ -203,6 +206,7 @@ apply_quirks(struct oxr_logger *log, struct oxr_instance *inst, const XrInstance
 	inst->quirks.no_validation_error_in_create_ref_space = false;
 	inst->quirks.parallel_views = false;
 	inst->quirks.no_texture_source_alpha = false;
+	inst->quirks.no_usage_bit_validation_in_create_swapchain = false;
 
 	if (starts_with("UnrealEngine", inst->appinfo.detected.engine.name) && //
 	    inst->appinfo.detected.engine.major == 4 &&                        //
@@ -214,6 +218,11 @@ apply_quirks(struct oxr_logger *log, struct oxr_instance *inst, const XrInstance
 	// the application name is "Unity Application" which is too generic.
 	if (strcmp("Beat Saber", create_info->applicationInfo.applicationName) == 0) {
 		inst->quirks.parallel_views = true;
+	}
+
+	// Metro Awakening sets XR_SWAPCHAIN_USAGE_INPUT_ATTACHMENT_BIT_KHR without requesting the extension.
+	if (strcmp("Impact", create_info->applicationInfo.applicationName) == 0) {
+		inst->quirks.no_usage_bit_validation_in_create_swapchain = true;
 	}
 
 	// Currently always true.
@@ -293,9 +302,9 @@ oxr_instance_create(struct oxr_logger *log,
 	}
 
 	// Might use the path_store and path_cache, do after them.
-	ret = oxr_instance_action_context_init(log, &inst->action_context);
+	ret = oxr_instance_action_context_create(log, &inst->action_context);
 	if (ret != XR_SUCCESS) {
-		return oxr_error(log, ret, "Failed to init instance action context");
+		return oxr_error(log, ret, "Failed to create instance action context");
 	}
 
 
@@ -333,6 +342,9 @@ oxr_instance_create(struct oxr_logger *log,
 #endif
 #ifdef OXR_HAVE_META_body_tracking_calibration
 	    .meta_body_tracking_calibration_enabled = extensions->META_body_tracking_calibration,
+#endif
+#ifdef OXR_HAVE_META_body_tracking_fidelity
+	    .meta_body_tracking_fidelity_enabled = extensions->META_body_tracking_fidelity,
 #endif
 #ifdef OXR_HAVE_ANDROID_face_tracking
 	    .android_face_tracking_enabled = extensions->ANDROID_face_tracking,
@@ -402,25 +414,27 @@ oxr_instance_create(struct oxr_logger *log,
 	        "\tquirks.no_validation_error_in_create_ref_space: %s\n"
 	        "\tquirks.skip_end_session: %s\n"
 	        "\tquirks.parallel_views: %s\n"
-	        "\tquirks.no_texture_source_alpha: %s\n",
-	        createInfo->applicationInfo.applicationName,                             //
-	        createInfo->applicationInfo.applicationVersion,                          //
-	        createInfo->applicationInfo.engineName,                                  //
-	        createInfo->applicationInfo.engineVersion,                               //
-	        XR_VERSION_MAJOR(createInfo->applicationInfo.apiVersion),                //
-	        XR_VERSION_MINOR(createInfo->applicationInfo.apiVersion),                //
-	        XR_VERSION_PATCH(createInfo->applicationInfo.apiVersion),                //
-	        inst->appinfo.detected.engine.name,                                      //
-	        inst->appinfo.detected.engine.major,                                     //
-	        inst->appinfo.detected.engine.minor,                                     //
-	        inst->appinfo.detected.engine.patch,                                     //
-	        inst->quirks.disable_vulkan_format_depth ? "true" : "false",             //
-	        inst->quirks.disable_vulkan_format_depth_stencil ? "true" : "false",     //
-	        inst->quirks.no_validation_error_in_create_ref_space ? "true" : "false", //
-	        inst->quirks.skip_end_session ? "true" : "false",                        //
-	        inst->quirks.parallel_views ? "true" : "false",                          //
-	        inst->quirks.no_texture_source_alpha ? "true" : "false"                  //
-	);                                                                               //
+	        "\tquirks.no_texture_source_alpha: %s\n"
+	        "\tquirks.ignore_invalid_swapchain_usage_bits: %s\n",
+	        createInfo->applicationInfo.applicationName,                                //
+	        createInfo->applicationInfo.applicationVersion,                             //
+	        createInfo->applicationInfo.engineName,                                     //
+	        createInfo->applicationInfo.engineVersion,                                  //
+	        XR_VERSION_MAJOR(createInfo->applicationInfo.apiVersion),                   //
+	        XR_VERSION_MINOR(createInfo->applicationInfo.apiVersion),                   //
+	        XR_VERSION_PATCH(createInfo->applicationInfo.apiVersion),                   //
+	        inst->appinfo.detected.engine.name,                                         //
+	        inst->appinfo.detected.engine.major,                                        //
+	        inst->appinfo.detected.engine.minor,                                        //
+	        inst->appinfo.detected.engine.patch,                                        //
+	        inst->quirks.disable_vulkan_format_depth ? "true" : "false",                //
+	        inst->quirks.disable_vulkan_format_depth_stencil ? "true" : "false",        //
+	        inst->quirks.no_validation_error_in_create_ref_space ? "true" : "false",    //
+	        inst->quirks.skip_end_session ? "true" : "false",                           //
+	        inst->quirks.parallel_views ? "true" : "false",                             //
+	        inst->quirks.no_texture_source_alpha ? "true" : "false",                    //
+	        inst->quirks.no_usage_bit_validation_in_create_swapchain ? "true" : "false" //
+	);                                                                                  //
 
 #ifdef XRT_FEATURE_RENDERDOC
 

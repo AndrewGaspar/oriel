@@ -1,10 +1,12 @@
 // Copyright 2018-2024, Collabora, Ltd.
 // Copyright 2023-2026, NVIDIA CORPORATION.
+// Copyright 2026, Beyley Cardellio
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
  * @brief  The objects representing OpenXR handles, and prototypes for internal functions used in the state tracker.
  * @author Jakob Bornecrantz <jakob@collabora.com>
+ * @author Beyley Cardellio <ep1cm1n10n123@gmail.com>
  * @author Korcan Hussein <korcan.hussein@collabora.com>
  * @ingroup oxr_main
  */
@@ -32,13 +34,17 @@
 
 #include "oxr_extension_support.h"
 #include "oxr_defines.h"
+#include "oxr_handle_base.h"
 #include "oxr_frame_sync.h"
 #include "oxr_forward_declarations.h"
+#include "oxr_refcounted.h"
 
 #include "path/oxr_path_store.h"
 
 #include "actions/oxr_subaction.h"
 #include "actions/oxr_dpad_state.h"
+#include "actions/oxr_session_action_context.h"
+#include "actions/oxr_session_attached_actions.h"
 #include "actions/oxr_interaction_profile_array.h"
 #include "actions/oxr_instance_path_cache.h"
 #include "actions/oxr_instance_action_context.h"
@@ -106,16 +112,7 @@ extern "C" {
  */
 
 
-#define XRT_MAX_HANDLE_CHILDREN 256
 #define OXR_MAX_BINDINGS_PER_ACTION 32
-
-/*!
- * Function pointer type for a handle destruction function.
- *
- * @relates oxr_handle_base
- */
-typedef XrResult (*oxr_handle_destroyer)(struct oxr_logger *log, struct oxr_handle_base *hb);
-
 
 
 /*
@@ -730,6 +727,9 @@ oxr_system_get_full_body_tracking_meta_support(struct oxr_logger *log, struct ox
 bool
 oxr_system_get_body_tracking_calibration_meta_support(struct oxr_logger *log, struct oxr_instance *inst);
 
+bool
+oxr_system_get_body_tracking_fidelity_meta_support(struct oxr_logger *log, struct oxr_instance *inst);
+
 /*
  *
  * oxr_event.cpp
@@ -836,6 +836,12 @@ oxr_xdev_list_space_create(struct oxr_logger *log,
                            const XrCreateXDevSpaceInfoMNDX *createInfo,
                            uint32_t index,
                            struct oxr_space **out_space);
+
+bool
+oxr_xdev_list_get_xdev(struct oxr_logger *log,
+                       struct oxr_xdev_list *xdl,
+                       XrXDevIdMNDX id,
+                       struct xrt_device **out_xdev);
 
 #endif // OXR_HAVE_MNDX_xdev_space
 
@@ -963,6 +969,12 @@ oxr_session_populate_egl(struct oxr_logger *log,
                          XrGraphicsBindingEGLMNDX const *next,
                          struct oxr_session *sess);
 
+XrResult
+oxr_egl_get_device(struct oxr_logger *log,
+                   struct oxr_system *sys,
+                   PFN_xrEglGetProcAddressMNDX getProcAddress,
+                   EGLDeviceEXT *out_egl_device);
+
 #endif
 
 /*
@@ -1062,38 +1074,6 @@ oxr_swapchain_d3d12_create(struct oxr_logger *,
  *
  */
 
-
-/*!
- * Used to hold diverse child handles and ensure orderly destruction.
- *
- * Each object referenced by an OpenXR handle should have one of these as its
- * first element, thus "extending" this class.
- */
-struct oxr_handle_base
-{
-	//! Magic (per-handle-type) value for debugging.
-	uint64_t debug;
-
-	/*!
-	 * Pointer to this object's parent handle holder, if any.
-	 */
-	struct oxr_handle_base *parent;
-
-	/*!
-	 * Array of children, if any.
-	 */
-	struct oxr_handle_base *children[XRT_MAX_HANDLE_CHILDREN];
-
-	/*!
-	 * Current handle state.
-	 */
-	enum oxr_handle_state state;
-
-	/*!
-	 * Destroy the object this handle refers to.
-	 */
-	oxr_handle_destroyer destroy;
-};
 
 /*!
  * Holds the properties that a system supports for a view configuration type.
@@ -1202,6 +1182,8 @@ struct oxr_extension_status
 };
 #undef MAKE_EXT_STATUS
 
+#define XRT_MAX_DEBUG_MESSENGERS 256
+
 /*!
  * Main object that ties everything together.
  *
@@ -1253,8 +1235,8 @@ struct oxr_instance
 	//! Path cache for actions, needs path_store to work.
 	struct oxr_instance_path_cache path_cache;
 
-	//! The default action context, holds things like suggested profiles.
-	struct oxr_instance_action_context action_context;
+	//! The default action context (reference-counted). Owned by instance; action sets also hold references.
+	struct oxr_instance_action_context *action_context;
 
 	struct
 	{
@@ -1314,10 +1296,17 @@ struct oxr_instance
 		 * causing most of the game to render as black, only showing glowing parts of the image.
 		 */
 		bool no_texture_source_alpha;
+
+		/*!
+		 * Don't return XR_ERROR_VALIDATION_FAILURE if an
+		 * application sets unsupported usage flags when
+		 * calling xrCreateSwapchain.
+		 */
+		bool no_usage_bit_validation_in_create_swapchain;
 	} quirks;
 
 	//! Debug messengers
-	struct oxr_debug_messenger *messengers[XRT_MAX_HANDLE_CHILDREN];
+	struct oxr_debug_messenger *messengers[XRT_MAX_DEBUG_MESSENGERS];
 
 	bool lifecycle_verbose;
 	bool debug_views;
@@ -1409,63 +1398,14 @@ struct oxr_session
 	struct os_precise_sleeper sleeper;
 
 	/*!
-	 * An array of action set attachments that this session owns.
-	 *
-	 * If non-null, this means action sets have been attached to this
-	 * session.
+	 * Holds all the action state that belongs on the session level.
 	 */
-	struct oxr_action_set_attachment *act_set_attachments;
+	struct oxr_session_action_context action_context;
 
 	/*!
-	 * Length of @ref oxr_session::act_set_attachments.
+	 * Per-session map of action key to action attachment (thread-safe).
 	 */
-	size_t action_set_attachment_count;
-
-	/*!
-	 * A map of action set key to action set attachments.
-	 *
-	 * If non-null, this means action sets have been attached to this
-	 * session, since this map points to elements of
-	 * oxr_session::act_set_attachments
-	 */
-	struct u_hashmap_int *act_sets_attachments_by_key;
-
-	/*!
-	 * A map of action key to action attachment.
-	 *
-	 * The action attachments are actually owned by the action set
-	 * attachments, but we own the action set attachments, so this is OK.
-	 *
-	 * If non-null, this means action sets have been attached to this
-	 * session, since this map points to @p oxr_action_attachment members of
-	 * @ref oxr_session::act_set_attachments elements.
-	 */
-	struct u_hashmap_int *act_attachments_by_key;
-
-	/*!
-	 * Clone of all suggested binding profiles at the point of action set/session attachment.
-	 * @ref oxr_session_attach_action_sets
-	 */
-	struct oxr_interaction_profile_array profiles_on_attachment;
-
-	//! Cache of the last known system roles generation_id
-	uint64_t dynamic_roles_generation_id;
-
-	//! Protects access to dynamic_roles_generation_id during sync actions
-	struct os_mutex sync_actions_mutex;
-
-	/*!
-	 * Currently bound interaction profile.
-	 * @{
-	 */
-
-#define OXR_PATH_MEMBER(X) XrPath X;
-
-	OXR_FOR_EACH_VALID_SUBACTION_PATH(OXR_PATH_MEMBER)
-#undef OXR_PATH_MEMBER
-	/*!
-	 * @}
-	 */
+	struct oxr_session_attached_actions attached_actions;
 
 	/*!
 	 * IPD, to be expanded to a proper 3D relation.
@@ -1618,41 +1558,6 @@ struct oxr_binding
  */
 
 /*!
- * A parsed equivalent of a list of sub-action paths.
- *
- * If @p any is true, then no paths were provided, which typically means any
- * input is acceptable.
- *
- * @ingroup oxr_main
- * @ingroup oxr_input
- */
-struct oxr_subaction_paths
-{
-	bool any;
-#define OXR_SUBPATH_MEMBER(X) bool X;
-	OXR_FOR_EACH_SUBACTION_PATH(OXR_SUBPATH_MEMBER)
-#undef OXR_SUBPATH_MEMBER
-};
-
-/*!
- * Helper function to determine if the set of paths in @p a is a subset of the
- * paths in @p b.
- *
- * @public @memberof oxr_subaction_paths
- */
-static inline bool
-oxr_subaction_paths_is_subset_of(const struct oxr_subaction_paths *a, const struct oxr_subaction_paths *b)
-{
-#define OXR_CHECK_SUBACTION_PATHS(X)                                                                                   \
-	if (a->X && !b->X) {                                                                                           \
-		return false;                                                                                          \
-	}
-	OXR_FOR_EACH_SUBACTION_PATH(OXR_CHECK_SUBACTION_PATHS)
-#undef OXR_CHECK_SUBACTION_PATHS
-	return true;
-}
-
-/*!
  * The data associated with the attachment of an Action Set (@ref
  * oxr_action_set) to as Session (@ref oxr_session).
  *
@@ -1667,8 +1572,8 @@ oxr_subaction_paths_is_subset_of(const struct oxr_subaction_paths *a, const stru
  */
 struct oxr_action_set_attachment
 {
-	//! Owning session.
-	struct oxr_session *sess;
+	//! Owning session action context.
+	struct oxr_session_action_context *sess_context;
 
 	//! Action set refcounted data
 	struct oxr_action_set_ref *act_set_ref;
@@ -1792,17 +1697,11 @@ struct oxr_action_attachment
 	//! This action's refcounted data
 	struct oxr_action_ref *act_ref;
 
-	/*!
-	 * The corresponding session.
-	 *
-	 * This will always be valid: the session outlives this object because
-	 * it owns act_set_attached.
-	 */
-	struct oxr_session *sess;
+	//! The session attached actions this action attachment belongs to.
+	struct oxr_session_attached_actions *attached_actions;
 
 	//! Unique key for the session hashmap.
 	uint32_t act_key;
-
 
 	/*!
 	 * For pose actions any subaction paths are special treated, at bind
@@ -1834,6 +1733,7 @@ oxr_space_type_is_reference(enum oxr_space_type space_type)
 	case OXR_SPACE_TYPE_REFERENCE_UNBOUNDED_MSFT:
 	case OXR_SPACE_TYPE_REFERENCE_COMBINED_EYE_VARJO:
 	case OXR_SPACE_TYPE_REFERENCE_LOCALIZATION_MAP_ML:
+	case OXR_SPACE_TYPE_REFERENCE_UNBOUNDED_ANDROID:
 		// These are reference spaces.
 		return true;
 
@@ -1964,33 +1864,6 @@ struct oxr_swapchain
 	XrResult (*release_image)(struct oxr_logger *, struct oxr_swapchain *, const XrSwapchainImageReleaseInfo *);
 };
 
-struct oxr_refcounted
-{
-	struct xrt_reference base;
-	//! Destruction callback
-	void (*destroy)(struct oxr_refcounted *);
-};
-
-/*!
- * Increase the reference count of @p orc.
- */
-static inline void
-oxr_refcounted_ref(struct oxr_refcounted *orc)
-{
-	xrt_reference_inc(&orc->base);
-}
-
-/*!
- * Decrease the reference count of @p orc, destroying it if it reaches 0.
- */
-static inline void
-oxr_refcounted_unref(struct oxr_refcounted *orc)
-{
-	if (xrt_reference_dec_and_is_zero(&orc->base)) {
-		orc->destroy(orc);
-	}
-}
-
 /*!
  * The reference-counted data of an action set.
  *
@@ -2021,11 +1894,7 @@ struct oxr_action_set_ref
 	//! Application supplied action set priority.
 	uint32_t priority;
 
-	struct
-	{
-		struct u_hashset *name_store;
-		struct u_hashset *loc_store;
-	} actions;
+	struct oxr_pair_hashset actions;
 
 	struct oxr_subaction_paths permitted_subaction_paths;
 };
@@ -2051,6 +1920,9 @@ struct oxr_action_set
 
 	//! Owner of this action set.
 	struct oxr_instance *inst;
+
+	//! Reference to the instance action context (reference-counted).
+	struct oxr_instance_action_context *inst_context;
 
 	/*!
 	 * The data for this action set that must live as long as any session we

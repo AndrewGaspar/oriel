@@ -1,4 +1,5 @@
 # Copyright 2019-2023, Collabora, Ltd.
+# Copyright 2026, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSL-1.0
 
 ####
@@ -9,7 +10,17 @@ add_library(
 	target_lists STATIC target_builder_interface.h target_builder_legacy.c target_lists.c
 			    target_lists.h
 	)
-target_link_libraries(target_lists PRIVATE xrt-interfaces aux_util aux_util_sink drv_includes)
+target_link_libraries(
+	target_lists
+	PUBLIC target_helpers
+	PRIVATE
+		xrt-interfaces
+		tracking-includes
+		aux_util
+		aux_util_sink
+		drv_includes
+		base
+	)
 target_include_directories(target_lists PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 ###
@@ -30,6 +41,7 @@ endif()
 
 if(XRT_BUILD_DRIVER_RIFT)
 	target_sources(target_lists PRIVATE target_builder_rift.c)
+	target_link_libraries(target_lists PRIVATE constellation)
 endif()
 
 if(XRT_BUILD_DRIVER_RIFT_S)
@@ -82,6 +94,10 @@ endif()
 
 if(XRT_BUILD_DRIVER_BLUBUR_S1)
 	target_link_libraries(target_lists PRIVATE drv_blubur_s1)
+endif()
+
+if(XRT_BUILD_DRIVER_CONTACTGLOVE)
+	target_link_libraries(target_lists PRIVATE drv_contactglove)
 endif()
 
 target_link_libraries(target_lists PRIVATE drv_cemu)
@@ -162,6 +178,10 @@ if(XRT_BUILD_DRIVER_RIFT)
 	target_link_libraries(target_lists PRIVATE drv_rift)
 endif()
 
+if(XRT_BUILD_DRIVER_RIFT_SENSOR)
+	target_link_libraries(target_lists PRIVATE drv_rift_sensor)
+endif()
+
 if(XRT_BUILD_DRIVER_RIFT_S)
 	target_link_libraries(target_lists PRIVATE drv_rift_s)
 endif()
@@ -239,6 +259,7 @@ if(XRT_MODULE_COMPOSITOR_MAIN OR XRT_MODULE_COMPOSITOR_NULL)
 			st_prober
 			target_lists
 			drv_includes
+			base
 		)
 	target_include_directories(target_instance PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -264,6 +285,7 @@ target_link_libraries(
 		st_prober
 		target_lists
 		drv_includes
+		base
 	)
 target_include_directories(target_instance_no_comp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 

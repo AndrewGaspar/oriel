@@ -66,33 +66,6 @@ oxr_action_create(struct oxr_logger *log,
 
 /*
  *
- * Subaction path functions
- *
- */
-
-/*!
- * Helper function to classify subaction_paths.
- *
- * Sets all members of @p subaction_paths ( @ref oxr_subaction_paths ) as
- * appropriate based on the subaction paths found in the list.
- *
- * If no paths are provided, @p subaction_paths->any will be true.
- *
- * @return false if an invalid subaction path is provided.
- *
- * @public @memberof oxr_instance
- * @see oxr_subaction_paths
- */
-bool
-oxr_classify_subaction_paths(struct oxr_logger *log,
-                             const struct oxr_instance *inst,
-                             uint32_t subaction_path_count,
-                             const XrPath *subaction_paths,
-                             struct oxr_subaction_paths *subaction_paths_out);
-
-
-/*
- *
  * Action input/output functions
  *
  */
@@ -117,17 +90,6 @@ oxr_action_cache_stop_output(struct oxr_logger *log, struct oxr_session *sess, s
  * Session action functions
  *
  */
-
-/*!
- * Given an action act_key, look up the @ref oxr_action_attachment of
- * the associated action in the given Session.
- *
- * @private @memberof oxr_session
- */
-void
-oxr_session_get_action_attachment(struct oxr_session *sess,
-                                  uint32_t act_key,
-                                  struct oxr_action_attachment **out_act_attached);
 
 /*!
  * @public @memberof oxr_session

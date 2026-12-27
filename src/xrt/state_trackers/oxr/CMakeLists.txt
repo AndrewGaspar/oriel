@@ -27,14 +27,27 @@ add_library(
 	actions/oxr_input_transform.h
 	actions/oxr_instance_action_context.c
 	actions/oxr_instance_action_context.h
+	actions/oxr_pair_hashset.c
+	actions/oxr_pair_hashset.h
 	actions/oxr_instance_path_cache.c
 	actions/oxr_instance_path_cache.h
 	actions/oxr_interaction_profile_array.c
 	actions/oxr_interaction_profile_array.h
+	actions/oxr_session_action_context.c
+	actions/oxr_session_action_context.h
+	actions/oxr_session_attached_actions.c
+	actions/oxr_session_attached_actions.h
 	actions/oxr_set_haptic.c
 	actions/oxr_set_haptic.h
+	actions/oxr_subaction.c
+	actions/oxr_subaction.h
 	common/oxr_defines.h
 	common/oxr_forward_declarations.h
+	common/oxr_handle_array.c
+	common/oxr_handle_array.h
+	common/oxr_handle_base.c
+	common/oxr_handle_base.h
+	common/oxr_refcounted.h
 	path/oxr_path_store.c
 	path/oxr_path_store.h
 	path/oxr_path_wrappers.h
@@ -51,7 +64,6 @@ add_library(
 	oxr_event.c
 	oxr_frame_sync.c
 	oxr_frame_sync.h
-	oxr_handle_base.c
 	oxr_instance.c
 	oxr_logger.c
 	oxr_logger.h
@@ -103,7 +115,7 @@ if(XRT_HAVE_OPENGL_GLX AND XRT_HAVE_XLIB)
 endif()
 
 if(XRT_HAVE_EGL)
-	target_sources(st_oxr PRIVATE oxr_session_gfx_egl.c)
+	target_sources(st_oxr PRIVATE oxr_session_gfx_egl.c oxr_egl.c)
 endif()
 
 if(XRT_HAVE_D3D11 OR XRT_HAVE_D3D12)

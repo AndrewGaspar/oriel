@@ -47,6 +47,11 @@ if(XRT_MODULE_AUX_VIVE)
 	add_subdirectory(vive)
 endif()
 
+# Modern HTC helper library, not related to lighthouse.
+if(XRT_MODULE_AUX_VIVE)
+	add_subdirectory(htc)
+endif()
+
 # Android library.
 if(ANDROID)
 	add_subdirectory(android)
@@ -55,4 +60,9 @@ endif()
 # Vulkan library.
 if(XRT_HAVE_VULKAN)
 	add_subdirectory(vk)
+endif()
+
+# onnxruntime wrapper library.
+if(XRT_HAVE_ONNXRUNTIME)
+	add_subdirectory(onnx)
 endif()

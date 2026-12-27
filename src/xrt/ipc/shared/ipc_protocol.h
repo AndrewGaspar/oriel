@@ -50,6 +50,15 @@
 typedef int pid_t;
 #endif
 
+// Define the format to use to print a pid type
+#if defined(XRT_ENV_MINGW)
+// On Mingw64, this is an int64, aka a signed long long
+#define PID_T_FMT "%lli"
+#else
+// On Linux and 'native' Windows, this is an int
+#define PID_T_FMT "%d"
+#endif
+
 /*
  *
  * Shared memory structs.
@@ -313,6 +322,18 @@ struct ipc_shared_memory
 };
 
 /*!
+ * Pointer-free arguments for creating an @ref xrt_hand_tracker over IPC.
+ */
+struct ipc_hand_tracker_create_info
+{
+	enum xrt_hand hand;
+	enum xrt_input_name requested_sources[2];
+	uint32_t requested_source_count;
+	bool has_locked_xdev;
+	uint32_t locked_xdev_id;
+};
+
+/*!
  * Initial info from a client when it connects.
  */
 struct ipc_client_description
@@ -360,7 +381,6 @@ struct ipc_app_state
 	pid_t pid;
 	struct xrt_application_info info;
 };
-
 
 /*!
  * Arguments for creating swapchains from native images.

@@ -1,31 +1,35 @@
 // Copyright 2018-2024, Collabora, Ltd.
 // Copyright 2023-2026, NVIDIA CORPORATION.
+// Copyright 2026, Beyley Cardellio
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
  * @brief  Holds input related functions.
  * @author Jakob Bornecrantz <jakob@collabora.com>
  * @author Korcan Hussein <korcan.hussein@collabora.com>
+ * @author Beyley Cardellio <ep1cm1n10n123@gmail.com>
  * @ingroup oxr_main
  */
+
+#include "xrt/xrt_compiler.h"
 
 #include "util/u_debug.h"
 #include "util/u_time.h"
 #include "util/u_misc.h"
-#include "math/m_vec2.h"
 
-#include "xrt/xrt_compiler.h"
+#include "math/m_vec2.h"
 
 #include "oxr_input.h"
 #include "oxr_binding.h"
+#include "oxr_pair_hashset.h"
 #include "oxr_subaction.h"
 #include "oxr_dpad_state.h"
 #include "oxr_input_transform.h"
 #include "oxr_generated_bindings.h"
+#include "oxr_handle_base.h"
 
 #include "../oxr_objects.h"
 #include "../oxr_logger.h"
-#include "../oxr_handle.h"
 #include "../oxr_two_call.h"
 #include "../oxr_conversions.h"
 #include "../oxr_xret.h"
@@ -59,10 +63,9 @@ struct oxr_profiles_per_subaction
  */
 
 static void
-print_profile_to_slog(struct oxr_logger *log,
-                      struct oxr_session *sess,
-                      struct oxr_sink_logger *slog,
-                      struct oxr_interaction_profile *profile,
+print_profile_to_slog(struct oxr_sink_logger *slog,
+                      const struct oxr_path_store *store,
+                      const struct oxr_interaction_profile *profile,
                       const char *point)
 {
 	if (!profile) {
@@ -73,22 +76,44 @@ print_profile_to_slog(struct oxr_logger *log,
 	const char *str = NULL;
 	size_t length = 0;
 
-	oxr_path_get_string(log, sess->sys->inst, profile->path, &str, &length);
+	oxr_path_store_get_string(store, profile->path, &str, &length);
 	oxr_slog(slog, "\n\t%s: %s '%s'", point, str, profile->localized_name);
 }
 
 static void
-print_profiles(struct oxr_logger *log, struct oxr_session *sess, const struct oxr_profiles_per_subaction *profiles)
+print_profiles(struct oxr_logger *log,
+               const struct oxr_path_store *store,
+               const struct oxr_profiles_per_subaction *profiles)
 {
 	struct oxr_sink_logger slog = {0};
 
 	oxr_slog(&slog, "Profiles:");
 
-#define PRINT_PROFILE(X) print_profile_to_slog(log, sess, &slog, profiles->X, #X);
+#define PRINT_PROFILE(X) print_profile_to_slog(&slog, store, profiles->X, #X);
 	OXR_FOR_EACH_VALID_SUBACTION_PATH(PRINT_PROFILE)
 #undef PRINT_PROFILE
 
 	oxr_log_slog(log, &slog);
+}
+
+/*!
+ * Given an Action Set handle, return the @ref oxr_action_set and the
+ * associated @ref oxr_action_set_attachment in the given Session.
+ */
+static void
+get_action_set_attachment(struct oxr_session_action_context *sess_context,
+                          XrActionSet actionSet,
+                          struct oxr_action_set_attachment **out_act_set_attached,
+                          struct oxr_action_set **out_act_set)
+{
+	struct oxr_action_set *act_set = XRT_CAST_OXR_HANDLE_TO_PTR(struct oxr_action_set *, actionSet);
+
+	// Make sure all are set.
+	*out_act_set = act_set;
+	*out_act_set_attached = NULL;
+
+	// Safe to call even if nothing has been attached.
+	oxr_session_action_context_find_set(sess_context, act_set->act_set_key, out_act_set_attached);
 }
 
 
@@ -97,12 +122,6 @@ print_profiles(struct oxr_logger *log, struct oxr_session *sess, const struct ox
  * Pre declare functions.
  *
  */
-
-static void
-oxr_session_get_action_set_attachment(struct oxr_session *sess,
-                                      XrActionSet actionSet,
-                                      struct oxr_action_set_attachment **act_set_attached,
-                                      struct oxr_action_set **act_set);
 
 static void
 oxr_action_cache_update(struct oxr_logger *log,
@@ -129,7 +148,7 @@ oxr_action_attachment_update(struct oxr_logger *log,
 static void
 oxr_action_bind_io(struct oxr_logger *log,
                    struct oxr_sink_logger *slog,
-                   struct oxr_session *sess,
+                   const struct oxr_path_store *store,
                    const struct oxr_roles *roles,
                    const struct oxr_action_ref *act_ref,
                    const uint32_t act_set_key,
@@ -215,8 +234,7 @@ oxr_action_cache_teardown(struct oxr_action_cache *cache)
 static void
 oxr_action_attachment_teardown(struct oxr_action_attachment *act_attached)
 {
-	struct oxr_session *sess = act_attached->sess;
-	u_hashmap_int_erase(sess->act_attachments_by_key, act_attached->act_key);
+	oxr_session_attached_actions_remove_action_attachment(act_attached->attached_actions, act_attached);
 
 #define CACHE_TEARDOWN(X) oxr_action_cache_teardown(&(act_attached->X));
 	OXR_FOR_EACH_SUBACTION_PATH(CACHE_TEARDOWN)
@@ -233,21 +251,26 @@ oxr_action_attachment_teardown(struct oxr_action_attachment *act_attached)
  */
 static XrResult
 oxr_action_attachment_init(struct oxr_logger *log,
-                           struct oxr_action_set_attachment *act_set_attached,
                            struct oxr_action_attachment *act_attached,
-                           struct oxr_action *act)
+                           struct oxr_session_attached_actions *attached_actions,
+                           struct oxr_action_set_attachment *act_set_attached,
+                           struct oxr_action_ref *act_ref)
 {
-	struct oxr_session *sess = act_set_attached->sess;
-	act_attached->sess = sess;
-	act_attached->act_set_attached = act_set_attached;
-	u_hashmap_int_insert(sess->act_attachments_by_key, act->act_key, act_attached);
-
 	// Reference this action's refcounted data
-	act_attached->act_ref = act->data;
-	oxr_refcounted_ref(&act_attached->act_ref->base);
+	oxr_refcounted_ref(&act_ref->base);
 
-	// Copy this for efficiency.
-	act_attached->act_key = act->act_key;
+	act_attached->attached_actions = attached_actions;
+	act_attached->act_set_attached = act_set_attached;
+	act_attached->act_key = act_ref->act_key; // Copy this for efficiency.
+	act_attached->act_ref = act_ref;
+
+	XrResult ret = oxr_session_attached_actions_add_action_attachment(attached_actions, act_attached);
+	if (ret != XR_SUCCESS) {
+		oxr_refcounted_unref(&act_attached->act_ref->base);
+		U_ZERO(act_attached);
+		return oxr_error(log, ret, "Failed to add action attachment to session attached actions");
+	}
+
 	return XR_SUCCESS;
 }
 
@@ -263,20 +286,27 @@ oxr_action_attachment_init(struct oxr_logger *log,
  */
 static XrResult
 oxr_action_set_attachment_init(struct oxr_logger *log,
-                               struct oxr_session *sess,
-                               struct oxr_action_set *act_set,
-                               struct oxr_action_set_attachment *act_set_attached)
+                               struct oxr_action_set_attachment *act_set_attached,
+                               struct oxr_session_action_context *action_context,
+                               struct oxr_action_set_ref *act_set_ref)
 {
-	act_set_attached->sess = sess;
-
 	// Reference this action set's refcounted data
-	act_set_attached->act_set_ref = act_set->data;
-	oxr_refcounted_ref(&act_set_attached->act_set_ref->base);
+	oxr_refcounted_ref(&act_set_ref->base);
 
-	u_hashmap_int_insert(sess->act_sets_attachments_by_key, act_set->act_set_key, act_set_attached);
+	act_set_attached->sess_context = action_context;
+	act_set_attached->act_set_key = act_set_ref->act_set_key; // Copy this for efficiency.
+	act_set_attached->act_set_ref = act_set_ref;
 
-	// Copy this for efficiency.
-	act_set_attached->act_set_key = act_set->act_set_key;
+	int h_ret = u_hashmap_int_insert(                //
+	    action_context->act_sets_attachments_by_key, //
+	    act_set_ref->act_set_key,                    //
+	    act_set_attached);                           //
+	if (h_ret < 0) {
+		oxr_refcounted_unref(&act_set_attached->act_set_ref->base);
+		U_ZERO(act_set_attached);
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE,
+		                 "Failed to add action set attachment to session action context");
+	}
 
 	return XR_SUCCESS;
 }
@@ -287,12 +317,13 @@ oxr_action_set_attachment_teardown(struct oxr_action_set_attachment *act_set_att
 	for (size_t i = 0; i < act_set_attached->action_attachment_count; ++i) {
 		oxr_action_attachment_teardown(&(act_set_attached->act_attachments[i]));
 	}
+
 	free(act_set_attached->act_attachments);
 	act_set_attached->act_attachments = NULL;
 	act_set_attached->action_attachment_count = 0;
 
-	struct oxr_session *sess = act_set_attached->sess;
-	u_hashmap_int_erase(sess->act_sets_attachments_by_key, act_set_attached->act_set_key);
+	struct oxr_session_action_context *sess_context = act_set_attached->sess_context;
+	u_hashmap_int_erase(sess_context->act_sets_attachments_by_key, act_set_attached->act_set_key);
 
 	// Unref this action set's refcounted data
 	oxr_refcounted_unref(&act_set_attached->act_set_ref->base);
@@ -309,8 +340,7 @@ oxr_action_set_ref_destroy_cb(struct oxr_refcounted *orc)
 {
 	struct oxr_action_set_ref *act_set_ref = (struct oxr_action_set_ref *)orc;
 
-	u_hashset_destroy(&act_set_ref->actions.name_store);
-	u_hashset_destroy(&act_set_ref->actions.loc_store);
+	oxr_pair_hashset_fini(&act_set_ref->actions);
 
 	free(act_set_ref);
 }
@@ -319,20 +349,15 @@ static XrResult
 oxr_action_set_destroy_cb(struct oxr_logger *log, struct oxr_handle_base *hb)
 {
 	struct oxr_action_set *act_set = (struct oxr_action_set *)hb;
-	struct oxr_instance_action_context *inst_context = &act_set->inst->action_context;
+	struct oxr_instance_action_context *inst_context = act_set->inst_context;
 
 	oxr_refcounted_unref(&act_set->data->base);
 	act_set->data = NULL;
 
-	if (act_set->name_item != NULL) {
-		u_hashset_erase_item(inst_context->action_sets.name_store, act_set->name_item);
-		free(act_set->name_item);
-		act_set->name_item = NULL;
-	}
-	if (act_set->loc_item != NULL) {
-		u_hashset_erase_item(inst_context->action_sets.loc_store, act_set->loc_item);
-		free(act_set->loc_item);
-		act_set->loc_item = NULL;
+	if (inst_context != NULL) {
+		oxr_pair_hashset_erase_and_free(&inst_context->action_sets, &act_set->name_item, &act_set->loc_item);
+		act_set->inst_context = NULL;
+		oxr_refcounted_unref(&inst_context->base);
 	}
 
 	free(act_set);
@@ -349,10 +374,13 @@ oxr_action_set_create(struct oxr_logger *log,
 {
 	// Mod music for all!
 	static uint32_t key_gen = 1;
+	XrResult ret;
 	int h_ret;
 
 	struct oxr_action_set *act_set = NULL;
 	OXR_ALLOCATE_HANDLE_OR_RETURN(log, act_set, OXR_XR_DEBUG_ACTIONSET, oxr_action_set_destroy_cb, &inst->handle);
+
+	act_set->inst_context = NULL;
 
 	struct oxr_action_set_ref *act_set_ref = U_TYPED_CALLOC(struct oxr_action_set_ref);
 	act_set_ref->permitted_subaction_paths.any = true;
@@ -365,26 +393,29 @@ oxr_action_set_create(struct oxr_logger *log,
 
 	act_set->inst = inst;
 
-	h_ret = u_hashset_create(&act_set_ref->actions.name_store);
-	if (h_ret != 0) {
+	ret = oxr_pair_hashset_init(log, &act_set_ref->actions);
+	if (ret != XR_SUCCESS) {
 		oxr_handle_destroy(log, &act_set->handle);
-		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to create name_store hashset");
-	}
-
-	h_ret = u_hashset_create(&act_set_ref->actions.loc_store);
-	if (h_ret != 0) {
-		oxr_handle_destroy(log, &act_set->handle);
-		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to create loc_store hashset");
+		return ret;
 	}
 
 	snprintf(act_set_ref->name, sizeof(act_set_ref->name), "%s", createInfo->actionSetName);
 
-	u_hashset_create_and_insert_str_c(inst_context->action_sets.name_store, createInfo->actionSetName,
-	                                  &act_set->name_item);
-	u_hashset_create_and_insert_str_c(inst_context->action_sets.loc_store, createInfo->localizedActionSetName,
-	                                  &act_set->loc_item);
+	h_ret = oxr_pair_hashset_insert_str_c(  //
+	    &inst_context->action_sets,         //
+	    createInfo->actionSetName,          //
+	    createInfo->localizedActionSetName, //
+	    &act_set->name_item,                //
+	    &act_set->loc_item);                //
+	if (h_ret != 0) {
+		oxr_handle_destroy(log, &act_set->handle);
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to insert action set name pair");
+	}
 
 	act_set_ref->priority = createInfo->priority;
+
+	oxr_refcounted_ref(&inst_context->base);
+	act_set->inst_context = inst_context;
 
 	*out_act_set = act_set;
 
@@ -413,16 +444,7 @@ oxr_action_destroy_cb(struct oxr_logger *log, struct oxr_handle_base *hb)
 	oxr_refcounted_unref(&act->data->base);
 	act->data = NULL;
 
-	if (act->name_item != NULL) {
-		u_hashset_erase_item(act->act_set->data->actions.name_store, act->name_item);
-		free(act->name_item);
-		act->name_item = NULL;
-	}
-	if (act->loc_item != NULL) {
-		u_hashset_erase_item(act->act_set->data->actions.loc_store, act->loc_item);
-		free(act->loc_item);
-		act->loc_item = NULL;
-	}
+	oxr_pair_hashset_erase_and_free(&act->act_set->data->actions, &act->name_item, &act->loc_item);
 
 	free(act);
 
@@ -440,10 +462,16 @@ oxr_action_create(struct oxr_logger *log,
 
 	// Mod music for all!
 	static uint32_t key_gen = 1;
+	int h_ret;
 
-	if (!oxr_classify_subaction_paths(log, inst, createInfo->countSubactionPaths, createInfo->subactionPaths,
-	                                  &subaction_paths)) {
-		return XR_ERROR_PATH_UNSUPPORTED;
+	bool bret = oxr_classify_subaction_paths( //
+	    &inst->path_cache,                    //
+	    createInfo->countSubactionPaths,      //
+	    createInfo->subactionPaths,           //
+	    &subaction_paths);                    //
+	if (!bret) {
+		//! @todo This is probably an internal runtime error since it should be validated before?
+		return oxr_error(log, XR_ERROR_PATH_UNSUPPORTED, "Bad internal codepath taken (bug?)");
 	}
 
 	struct oxr_action *act = NULL;
@@ -475,9 +503,16 @@ oxr_action_create(struct oxr_logger *log,
 
 	snprintf(act_ref->name, sizeof(act_ref->name), "%s", createInfo->actionName);
 
-	u_hashset_create_and_insert_str_c(act_set->data->actions.name_store, createInfo->actionName, &act->name_item);
-	u_hashset_create_and_insert_str_c(act_set->data->actions.loc_store, createInfo->localizedActionName,
-	                                  &act->loc_item);
+	h_ret = oxr_pair_hashset_insert_str_c( //
+	    &act_set->data->actions,           //
+	    createInfo->actionName,            //
+	    createInfo->localizedActionName,   //
+	    &act->name_item,                   //
+	    &act->loc_item);                   //
+	if (h_ret != 0) {
+		oxr_handle_destroy(log, &act->handle);
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to insert action name pair");
+	}
 
 	*out_act = act;
 
@@ -491,50 +526,6 @@ oxr_action_create(struct oxr_logger *log,
  *
  */
 
-bool
-oxr_classify_subaction_paths(struct oxr_logger *log,
-                             const struct oxr_instance *inst,
-                             uint32_t subaction_path_count,
-                             const XrPath *subaction_paths,
-                             struct oxr_subaction_paths *subaction_paths_out)
-{
-	const char *str = NULL;
-	size_t length = 0;
-	bool ret = true;
-
-	// Reset the subaction_paths completely.
-	U_ZERO(subaction_paths_out);
-
-	if (subaction_path_count == 0) {
-		subaction_paths_out->any = true;
-		return ret;
-	}
-
-	for (uint32_t i = 0; i < subaction_path_count; i++) {
-		XrPath path = subaction_paths[i];
-
-#define IDENTIFY_PATH(X)                                                                                               \
-	else if (path == inst->path_cache.X)                                                                           \
-	{                                                                                                              \
-		subaction_paths_out->X = true;                                                                         \
-	}
-
-
-		if (path == XR_NULL_PATH) {
-			subaction_paths_out->any = true;
-		}
-		OXR_FOR_EACH_VALID_SUBACTION_PATH(IDENTIFY_PATH) else
-		{
-			oxr_path_get_string(log, inst, path, &str, &length);
-
-			oxr_warn(log, " unrecognized sub action path '%s'", str);
-			ret = false;
-		}
-#undef IDENTIFY_PATH
-	}
-	return ret;
-}
-
 XrResult
 oxr_action_get_pose_input(struct oxr_session *sess,
                           uint32_t act_key,
@@ -543,8 +534,7 @@ oxr_action_get_pose_input(struct oxr_session *sess,
 {
 	struct oxr_action_attachment *act_attached = NULL;
 
-	oxr_session_get_action_attachment(sess, act_key, &act_attached);
-
+	oxr_session_attached_actions_find(&sess->attached_actions, act_key, &act_attached);
 	if (act_attached == NULL) {
 		return XR_SUCCESS;
 	}
@@ -770,7 +760,7 @@ get_matched_xrpath(struct oxr_binding *b, const struct oxr_action_ref *act)
 static void
 get_binding(struct oxr_logger *log,
             struct oxr_sink_logger *slog,
-            struct oxr_session *sess,
+            const struct oxr_path_store *store,
             const struct oxr_roles *roles,
             const struct oxr_action_ref *act_ref,
             struct oxr_interaction_profile *profile,
@@ -818,7 +808,7 @@ get_binding(struct oxr_logger *log,
 		return;
 	}
 
-	oxr_path_get_string(log, sess->sys->inst, profile->path, &profile_str, &length);
+	oxr_path_store_get_string(store, profile->path, &profile_str, &length);
 
 	oxr_slog(slog, "\t\tProfile: %s\n", profile_str);
 
@@ -855,7 +845,7 @@ get_binding(struct oxr_logger *log,
 
 		XrPath matched_path = get_matched_xrpath(binding_point, act_ref);
 
-		oxr_path_get_string(log, sess->sys->inst, matched_path, &str, &length);
+		oxr_path_store_get_string(store, matched_path, &str, &length);
 		oxr_slog(slog, "\t\t\tBinding: %s\n", str);
 
 		if (binding_point->subaction_path != subaction_path) {
@@ -911,15 +901,11 @@ get_by_device(const struct oxr_interaction_profile_array *array,
 }
 
 static void
-oxr_find_profiles_from_roles(struct oxr_logger *log,
-                             struct oxr_session *sess,
-                             const struct oxr_roles *roles,
-                             struct oxr_profiles_per_subaction *out_profiles)
+find_profiles_from_roles(const struct oxr_instance_path_cache *cache,
+                         const struct oxr_interaction_profile_array *array,
+                         const struct oxr_roles *roles,
+                         struct oxr_profiles_per_subaction *out_profiles)
 {
-	// Convenience.
-	const struct oxr_instance_path_cache *cache = &sess->sys->inst->path_cache;
-	const struct oxr_interaction_profile_array *array = &sess->profiles_on_attachment;
-
 #define FIND_PROFILE(X)                                                                                                \
 	if (!get_by_name(array, cache, GET_PROFILE_NAME_BY_ROLE(roles, X), &out_profiles->X)) {                        \
 		struct xrt_device *xdev = GET_XDEV_BY_ROLE(roles, X);                                                  \
@@ -937,13 +923,13 @@ oxr_find_profiles_from_roles(struct oxr_logger *log,
  */
 static XrResult
 oxr_action_attachment_bind(struct oxr_logger *log,
+                           struct oxr_instance *inst,
                            struct oxr_action_attachment *act_attached,
                            const struct oxr_roles *roles,
                            const struct oxr_profiles_per_subaction *profiles)
 {
 	struct oxr_sink_logger slog = {0};
 	const struct oxr_action_ref *act_ref = act_attached->act_ref;
-	struct oxr_session *sess = act_attached->sess;
 	const uint32_t act_set_key = act_attached->act_set_attached->act_set_key;
 
 	// Start logging into a single buffer.
@@ -958,8 +944,8 @@ oxr_action_attachment_bind(struct oxr_logger *log,
 
 #define BIND_SUBACTION(NAME, NAME_CAPS, PATH)                                                                          \
 	if (act_ref->subaction_paths.NAME || act_ref->subaction_paths.any) {                                           \
-		oxr_action_bind_io(log, &slog, sess, roles, act_ref, act_set_key, &act_attached->NAME, profiles->NAME, \
-		                   OXR_SUB_ACTION_PATH_##NAME_CAPS);                                                   \
+		oxr_action_bind_io(log, &slog, &inst->path_store, roles, act_ref, act_set_key, &act_attached->NAME,    \
+		                   profiles->NAME, OXR_SUB_ACTION_PATH_##NAME_CAPS);                                   \
 	}
 	OXR_FOR_EACH_VALID_SUBACTION_PATH_DETAILED(BIND_SUBACTION)
 #undef BIND_SUBACTION
@@ -993,7 +979,7 @@ oxr_action_attachment_bind(struct oxr_logger *log,
 	oxr_slog(&slog, "\tDone");
 
 	// Also frees all data.
-	if (sess->sys->inst->debug_bindings) {
+	if (inst->debug_bindings) {
 		oxr_log_slog(log, &slog);
 	} else {
 		oxr_slog_cancel(&slog);
@@ -1089,7 +1075,7 @@ oxr_input_supressed(struct oxr_session *sess,
 
 		struct oxr_action_set *other_act_set = NULL;
 		struct oxr_action_set_attachment *other_act_set_attached = NULL;
-		oxr_session_get_action_set_attachment(sess, set, &other_act_set_attached, &other_act_set);
+		get_action_set_attachment(&sess->action_context, set, &other_act_set_attached, &other_act_set);
 
 		if (other_act_set_attached == NULL) {
 			continue;
@@ -1531,7 +1517,7 @@ oxr_action_attachment_update(struct oxr_logger *log,
 static bool
 oxr_action_populate_input_transform(struct oxr_logger *log,
                                     struct oxr_sink_logger *slog,
-                                    struct oxr_session *sess,
+                                    const struct oxr_path_store *store,
                                     const struct oxr_action_ref *act_ref,
                                     struct oxr_action_input *action_input)
 {
@@ -1539,7 +1525,7 @@ oxr_action_populate_input_transform(struct oxr_logger *log,
 	assert(action_input->transform_count == 0);
 	const char *str;
 	size_t length;
-	oxr_path_get_string(log, sess->sys->inst, action_input->bound_path, &str, &length);
+	oxr_path_store_get_string(store, action_input->bound_path, &str, &length);
 
 	enum xrt_input_type t = XRT_GET_INPUT_TYPE(action_input->input->name);
 
@@ -1561,8 +1547,7 @@ oxr_action_populate_input_transform(struct oxr_logger *log,
  * @returns true if settings were found and written to @p out_dpad_settings
  */
 static bool
-find_matching_dpad(struct oxr_logger *log,
-                   struct oxr_instance *inst,
+find_matching_dpad(const struct oxr_path_store *store,
                    struct oxr_dpad_entry *dpad_entry,
                    const char *bound_path_string,
                    struct oxr_dpad_binding_modification **out_dpad_binding)
@@ -1571,8 +1556,8 @@ find_matching_dpad(struct oxr_logger *log,
 		for (uint32_t i = 0; i < dpad_entry->dpad_count; i++) {
 			const char *dpad_path_string;
 			size_t dpad_path_length;
-			oxr_path_get_string(log, inst, dpad_entry->dpads[i].binding, &dpad_path_string,
-			                    &dpad_path_length);
+			oxr_path_store_get_string(store, dpad_entry->dpads[i].binding, &dpad_path_string,
+			                          &dpad_path_length);
 			if (strncmp(bound_path_string, dpad_path_string, dpad_path_length) == 0) {
 				*out_dpad_binding = &dpad_entry->dpads[i];
 				return true;
@@ -1594,7 +1579,7 @@ find_matching_dpad(struct oxr_logger *log,
 static bool
 oxr_action_populate_input_transform_dpad(struct oxr_logger *log,
                                          struct oxr_sink_logger *slog,
-                                         struct oxr_session *sess,
+                                         const struct oxr_path_store *store,
                                          const struct oxr_action_ref *act_ref,
                                          struct oxr_dpad_entry *dpad_entry,
                                          enum oxr_dpad_region dpad_region,
@@ -1609,11 +1594,11 @@ oxr_action_populate_input_transform_dpad(struct oxr_logger *log,
 
 	const char *bound_path_string;
 	size_t bound_path_length;
-	oxr_path_get_string(log, sess->sys->inst, action_input->bound_path, &bound_path_string, &bound_path_length);
+	oxr_path_store_get_string(store, action_input->bound_path, &bound_path_string, &bound_path_length);
 
 	// find correct dpad entry
 	struct oxr_dpad_binding_modification *dpad_binding_modification = NULL;
-	find_matching_dpad(log, sess->sys->inst, dpad_entry, bound_path_string, &dpad_binding_modification);
+	find_matching_dpad(store, dpad_entry, bound_path_string, &dpad_binding_modification);
 
 	enum xrt_input_type t = XRT_GET_INPUT_TYPE(action_input->input->name);
 	enum xrt_input_type activate_t = XRT_GET_INPUT_TYPE(action_input->dpad_activate_name);
@@ -1665,16 +1650,13 @@ is_dpad_region_for_emulation(const char *start, const char *end)
 
 // based on get_subaction_path_from_path
 static bool
-get_dpad_region_from_path(struct oxr_logger *log,
-                          struct oxr_instance *inst,
-                          XrPath path,
-                          enum oxr_dpad_region *out_dpad_region)
+get_dpad_region_from_path(const struct oxr_path_store *store, XrPath path, enum oxr_dpad_region *out_dpad_region)
 {
 	const char *str = NULL;
 	size_t length = 0;
 	XrResult ret;
 
-	ret = oxr_path_get_string(log, inst, path, &str, &length);
+	ret = oxr_path_store_get_string(store, path, &str, &length);
 	if (ret != XR_SUCCESS) {
 		return false;
 	}
@@ -1712,7 +1694,7 @@ get_dpad_region_from_path(struct oxr_logger *log,
 static void
 oxr_action_bind_io(struct oxr_logger *log,
                    struct oxr_sink_logger *slog,
-                   struct oxr_session *sess,
+                   const struct oxr_path_store *store,
                    const struct oxr_roles *roles,
                    const struct oxr_action_ref *act_ref,
                    const uint32_t act_set_key,
@@ -1732,7 +1714,7 @@ oxr_action_bind_io(struct oxr_logger *log,
 	get_binding(        //
 	    log,            // log
 	    slog,           // slog
-	    sess,           // sess
+	    store,          // store
 	    roles,          // roles
 	    act_ref,        // act_ref
 	    profile,        // profile
@@ -1755,13 +1737,13 @@ oxr_action_bind_io(struct oxr_logger *log,
 			         xr_action_type_to_str(act_ref->action_type));
 
 			enum oxr_dpad_region dpad_region;
-			if (get_dpad_region_from_path(log, sess->sys->inst, inputs[i].bound_path, &dpad_region)) {
+			if (get_dpad_region_from_path(store, inputs[i].bound_path, &dpad_region)) {
 				struct oxr_dpad_entry *entry = oxr_dpad_state_get(&profile->dpad_state, act_set_key);
 
 				bool bret = oxr_action_populate_input_transform_dpad( //
 				    log,                                              //
 				    slog,                                             //
-				    sess,                                             //
+				    store,                                            //
 				    act_ref,                                          //
 				    entry,                                            //
 				    dpad_region,                                      //
@@ -1773,7 +1755,7 @@ oxr_action_bind_io(struct oxr_logger *log,
 					cache->inputs[count++] = inputs[i];
 					continue;
 				}
-			} else if (oxr_action_populate_input_transform(log, slog, sess, act_ref, &(inputs[i]))) {
+			} else if (oxr_action_populate_input_transform(log, slog, store, act_ref, &(inputs[i]))) {
 				cache->inputs[count++] = inputs[i];
 				continue;
 			}
@@ -1819,100 +1801,76 @@ oxr_action_bind_io(struct oxr_logger *log,
  *
  */
 
-/*!
- * Given an Action Set handle, return the @ref oxr_action_set and the
- * associated
- * @ref oxr_action_set_attachment in the given Session.
- *
- * @private @memberof oxr_session
- */
-static void
-oxr_session_get_action_set_attachment(struct oxr_session *sess,
-                                      XrActionSet actionSet,
-                                      struct oxr_action_set_attachment **act_set_attached,
-                                      struct oxr_action_set **act_set)
-{
-	void *ptr = NULL;
-	*act_set = XRT_CAST_OXR_HANDLE_TO_PTR(struct oxr_action_set *, actionSet);
-	*act_set_attached = NULL;
-
-	// In case no action_sets have been attached.
-	if (sess->act_sets_attachments_by_key == NULL) {
-		return;
-	}
-
-	int ret = u_hashmap_int_find(sess->act_sets_attachments_by_key, (*act_set)->act_set_key, &ptr);
-	if (ret == 0) {
-		*act_set_attached = (struct oxr_action_set_attachment *)ptr;
-	}
-}
-
-void
-oxr_session_get_action_attachment(struct oxr_session *sess,
-                                  uint32_t act_key,
-                                  struct oxr_action_attachment **out_act_attached)
-{
-	void *ptr = NULL;
-
-	int ret = u_hashmap_int_find(sess->act_attachments_by_key, act_key, &ptr);
-	if (ret == 0) {
-		*out_act_attached = (struct oxr_action_attachment *)ptr;
-	}
-}
-
-static inline size_t
-oxr_handle_base_get_num_children(struct oxr_handle_base *hb)
-{
-	size_t ret = 0;
-	for (uint32_t i = 0; i < XRT_MAX_HANDLE_CHILDREN; ++i) {
-		if (hb->children[i] != NULL) {
-			++ret;
-		}
-	}
-	return ret;
-}
-
 XrResult
 oxr_session_attach_action_sets(struct oxr_logger *log,
                                struct oxr_session *sess,
                                const XrSessionActionSetsAttachInfo *bindInfo)
 {
 	struct oxr_instance *inst = sess->sys->inst;
+	XrResult ret = XR_SUCCESS;
 
-	const struct oxr_instance_action_context *inst_context = &inst->action_context;
+	const struct oxr_instance_action_context *inst_context = inst->action_context;
+	struct oxr_session_attached_actions *attached_actions = &sess->attached_actions;
+	struct oxr_session_action_context *sess_context = &sess->action_context;
 
-	oxr_interaction_profile_array_clone(&inst_context->suggested_profiles, &sess->profiles_on_attachment);
+	oxr_interaction_profile_array_clone(&inst_context->suggested_profiles, &sess_context->profiles_on_attachment);
 
 	// Allocate room for list. No need to check if anything has been
 	// attached the API function does that.
-	sess->action_set_attachment_count = bindInfo->countActionSets;
-	sess->act_set_attachments =
-	    U_TYPED_ARRAY_CALLOC(struct oxr_action_set_attachment, sess->action_set_attachment_count);
+	sess->action_context.action_set_attachment_count = bindInfo->countActionSets;
+	sess->action_context.act_set_attachments =
+	    U_TYPED_ARRAY_CALLOC(struct oxr_action_set_attachment, sess->action_context.action_set_attachment_count);
 
 	// Set up the per-session data for these action sets.
-	for (uint32_t i = 0; i < sess->action_set_attachment_count; i++) {
+	for (uint32_t i = 0; i < sess->action_context.action_set_attachment_count; i++) {
 		struct oxr_action_set *act_set =
 		    XRT_CAST_OXR_HANDLE_TO_PTR(struct oxr_action_set *, bindInfo->actionSets[i]);
 		struct oxr_action_set_ref *act_set_ref = act_set->data;
 		act_set_ref->ever_attached = true;
-		struct oxr_action_set_attachment *act_set_attached = &sess->act_set_attachments[i];
-		oxr_action_set_attachment_init(log, sess, act_set, act_set_attached);
+
+		struct oxr_action_set_attachment *act_set_attached = &sess->action_context.act_set_attachments[i];
+		ret = oxr_action_set_attachment_init( //
+		    log,                              //
+		    act_set_attached,                 //
+		    sess_context,                     //
+		    act_set->data);                   //
+		if (ret != XR_SUCCESS) {
+			// @todo: unwind the loop and free the attachments.
+			assert(false);
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "oxr_action_set_attachment_init failed");
+		}
 
 		// Allocate the action attachments for this set.
-		act_set_attached->action_attachment_count = oxr_handle_base_get_num_children(&act_set->handle);
+		act_set_attached->action_attachment_count = act_set->handle.children.count;
 		act_set_attached->act_attachments =
 		    U_TYPED_ARRAY_CALLOC(struct oxr_action_attachment, act_set_attached->action_attachment_count);
+		if (act_set_attached->act_attachments == NULL) {
+			// @todo: unwind the loop and free the attachments.
+			assert(false);
+			return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to allocate action attachments");
+		}
 
 		// Set up the per-session data for the actions.
 		uint32_t child_index = 0;
-		for (uint32_t k = 0; k < XRT_MAX_HANDLE_CHILDREN; k++) {
-			struct oxr_action *act = (struct oxr_action *)act_set->handle.children[k];
+		for (uint32_t k = 0; k < act_set->handle.children.count; k++) {
+			struct oxr_action *act = (struct oxr_action *)act_set->handle.children.handles[k];
 			if (act == NULL) {
 				continue;
 			}
 
 			struct oxr_action_attachment *act_attached = &act_set_attached->act_attachments[child_index];
-			oxr_action_attachment_init(log, act_set_attached, act_attached, act);
+			ret = oxr_action_attachment_init( //
+			    log,                          //
+			    act_attached,                 //
+			    attached_actions,             //
+			    act_set_attached,             //
+			    act->data);                   //
+			if (ret != XR_SUCCESS) {
+				// @todo: unwind the loop and free the attachments.
+				assert(false);
+				return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "oxr_action_attachment_init failed");
+			}
+
 			++child_index;
 		}
 	}
@@ -1927,23 +1885,34 @@ oxr_session_attach_action_sets(struct oxr_logger *log,
 }
 
 static XrResult
-oxr_session_update_action_bindings(struct oxr_logger *log, struct oxr_session *sess, const struct oxr_roles *roles)
+session_update_action_bindings(struct oxr_logger *log,
+                               struct oxr_instance *inst,
+                               struct oxr_session_action_context *action_context,
+                               const struct oxr_roles *roles,
+                               bool *out_interaction_profile_changed)
 {
+	// Convenience.
+	const struct oxr_path_store *store = &inst->path_store;
+	const struct oxr_instance_path_cache *cache = &inst->path_cache;
+	const struct oxr_interaction_profile_array *array = &action_context->profiles_on_attachment;
+
 	struct oxr_profiles_per_subaction profiles = {0};
-	oxr_find_profiles_from_roles(log, sess, roles, &profiles);
+	find_profiles_from_roles(cache, array, roles, &profiles);
 
 	// Dump selected profiles if debugging.
-	if (sess->sys->inst->debug_bindings) {
-		print_profiles(log, sess, &profiles);
+	if (inst->debug_bindings) {
+		print_profiles(log, store, &profiles);
 	}
 
-	for (size_t i = 0; i < sess->action_set_attachment_count; i++) {
-		struct oxr_action_set_attachment *act_set_attached = &sess->act_set_attachments[i];
+	for (size_t i = 0; i < action_context->action_set_attachment_count; i++) {
+		struct oxr_action_set_attachment *act_set_attached = &action_context->act_set_attachments[i];
 		for (size_t k = 0; k < act_set_attached->action_attachment_count; k++) {
 			struct oxr_action_attachment *act_attached = &act_set_attached->act_attachments[k];
-			oxr_action_attachment_bind(log, act_attached, roles, &profiles);
+			oxr_action_attachment_bind(log, inst, act_attached, roles, &profiles);
 		}
 	}
+
+	bool interaction_profile_changed = false;
 
 	/*
 	 * This code will only send events (and update the bindings) if there
@@ -1957,15 +1926,17 @@ oxr_session_update_action_bindings(struct oxr_logger *log, struct oxr_session *s
 		if (path == XR_NULL_PATH) {                                                                            \
 			break; /* Only update on "active" interaction profiles per sub-action path. */                 \
 		}                                                                                                      \
-		if (sess->X != path) {                                                                                 \
-			sess->X = path;                                                                                \
-			oxr_event_push_XrEventDataInteractionProfileChanged(log, sess);                                \
+		if (action_context->X != path) {                                                                       \
+			action_context->X = path;                                                                      \
+			interaction_profile_changed = true;                                                            \
 		}                                                                                                      \
 	} while (false);
 	OXR_FOR_EACH_VALID_SUBACTION_PATH(POPULATE_PROFILE)
 #undef POPULATE_PROFILE
 
-	return oxr_session_success_result(sess);
+	*out_interaction_profile_changed = interaction_profile_changed;
+
+	return XR_SUCCESS;
 }
 
 XrResult
@@ -1975,6 +1946,9 @@ oxr_action_sync_data(struct oxr_logger *log,
                      const XrActiveActionSet *actionSets,
                      const XrActiveActionSetPrioritiesEXT *activePriorities)
 {
+	struct oxr_session_action_context *sess_context = &sess->action_context;
+	struct oxr_instance *inst = sess->sys->inst;
+
 	struct oxr_action_set *act_set = NULL;
 	struct oxr_action_set_attachment *act_set_attached = NULL;
 
@@ -1985,7 +1959,7 @@ oxr_action_sync_data(struct oxr_logger *log,
 
 	// Check that all action sets has been attached.
 	for (uint32_t i = 0; i < countActionSets; i++) {
-		oxr_session_get_action_set_attachment(sess, actionSets[i].actionSet, &act_set_attached, &act_set);
+		get_action_set_attachment(sess_context, actionSets[i].actionSet, &act_set_attached, &act_set);
 		if (act_set_attached == NULL) {
 			return oxr_error(log, XR_ERROR_ACTIONSET_NOT_ATTACHED,
 			                 "(actionSets[%i].actionSet) action set '%s' has "
@@ -2016,12 +1990,23 @@ oxr_action_sync_data(struct oxr_logger *log,
 
 	// Should we redo the bindings?
 	{
-		os_mutex_lock(&sess->sync_actions_mutex);
-		if (sess->dynamic_roles_generation_id < roles.roles.generation_id) {
-			sess->dynamic_roles_generation_id = roles.roles.generation_id;
-			oxr_session_update_action_bindings(log, sess, &roles);
+		bool interaction_profile_changed = false;
+
+		os_mutex_lock(&sess_context->sync_actions_mutex);
+		if (sess_context->dynamic_roles_generation_id < roles.roles.generation_id) {
+			sess_context->dynamic_roles_generation_id = roles.roles.generation_id;
+			session_update_action_bindings(    //
+			    log,                           //
+			    inst,                          //
+			    sess_context,                  //
+			    &roles,                        //
+			    &interaction_profile_changed); //
 		}
-		os_mutex_unlock(&sess->sync_actions_mutex);
+		os_mutex_unlock(&sess_context->sync_actions_mutex);
+
+		if (interaction_profile_changed) {
+			oxr_event_push_XrEventDataInteractionProfileChanged(log, sess);
+		}
 	}
 
 	if (countActionSets == 0) {
@@ -2033,16 +2018,16 @@ oxr_action_sync_data(struct oxr_logger *log,
 	int64_t now = time_state_get_now(sess->sys->inst->timekeeping);
 
 	// Loop over all xdev devices.
-	for (size_t i = 0; i < sess->sys->xsysd->xdev_count; i++) {
-		if (sess->sys->xsysd->xdevs[i]) {
-			xrt_result_t xret = xrt_device_update_inputs(sess->sys->xsysd->xdevs[i]);
-			OXR_CHECK_XRET(log, sess, xret, oxr_action_sync_data);
+	for (size_t i = 0; i < sess->sys->xsysd->static_xdev_count; i++) {
+		if (sess->sys->xsysd->static_xdevs[i]) {
+			xrt_result_t xret = xrt_device_update_inputs(sess->sys->xsysd->static_xdevs[i]);
+			OXR_CHECK_XRET(log, sess, xret, xrt_device_update_inputs);
 		}
 	}
 
 	// Reset all action set attachments.
-	for (size_t i = 0; i < sess->action_set_attachment_count; ++i) {
-		act_set_attached = &sess->act_set_attachments[i];
+	for (size_t i = 0; i < sess_context->action_set_attachment_count; ++i) {
+		act_set_attached = &sess_context->act_set_attachments[i];
 		U_ZERO(&act_set_attached->requested_subaction_paths);
 	}
 
@@ -2051,14 +2036,13 @@ oxr_action_sync_data(struct oxr_logger *log,
 	//! @todo can be listed more than once with different paths!
 	for (uint32_t i = 0; i < countActionSets; i++) {
 		struct oxr_subaction_paths subaction_paths;
-		oxr_session_get_action_set_attachment(sess, actionSets[i].actionSet, &act_set_attached, &act_set);
+		get_action_set_attachment(sess_context, actionSets[i].actionSet, &act_set_attached, &act_set);
 		assert(act_set_attached != NULL);
 
-		if (!oxr_classify_subaction_paths(log, sess->sys->inst, 1, &actionSets[i].subactionPath,
-		                                  &subaction_paths)) {
-			return XR_ERROR_PATH_UNSUPPORTED;
+		if (!oxr_classify_subaction_path(&inst->path_cache, actionSets[i].subactionPath, &subaction_paths)) {
+			//! @todo Probably an internal runtime error since it should be validated before?
+			return oxr_error(log, XR_ERROR_PATH_UNSUPPORTED, "Bad internal codepath taken (bug?)");
 		}
-
 
 		/* never error when requesting any subactionpath */
 		bool any_action_with_subactionpath = subaction_paths.any;
@@ -2087,10 +2071,9 @@ oxr_action_sync_data(struct oxr_logger *log,
 	}
 
 	// Now, update all action attachments
-	for (size_t i = 0; i < sess->action_set_attachment_count; ++i) {
-		act_set_attached = &sess->act_set_attachments[i];
+	for (size_t i = 0; i < sess_context->action_set_attachment_count; ++i) {
+		act_set_attached = &sess_context->act_set_attachments[i];
 		struct oxr_subaction_paths subaction_paths = act_set_attached->requested_subaction_paths;
-
 
 		for (uint32_t k = 0; k < act_set_attached->action_attachment_count; k++) {
 			struct oxr_action_attachment *act_attached = &act_set_attached->act_attachments[k];
@@ -2138,7 +2121,7 @@ oxr_action_enumerate_bound_sources(struct oxr_logger *log,
 	uint32_t path_count = 0;
 	XrPath temp[OXR_MAX_BINDINGS_PER_ACTION] = {0};
 
-	oxr_session_get_action_attachment(sess, act_key, &act_attached);
+	oxr_session_attached_actions_find(&sess->attached_actions, act_key, &act_attached);
 	if (act_attached == NULL) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "act_key did not find any action");
 	}

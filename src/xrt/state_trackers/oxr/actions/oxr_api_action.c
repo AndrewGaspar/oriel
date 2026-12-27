@@ -21,11 +21,12 @@
 #include "oxr_input.h"
 #include "oxr_binding.h"
 #include "oxr_haptic.h"
+#include "oxr_session_action_context.h"
+#include "oxr_handle_base.h"
 
 #include "../oxr_api_verify.h"
 #include "../oxr_objects.h"
 #include "../oxr_logger.h"
-#include "../oxr_handle.h"
 #include "../oxr_chain.h"
 #include "../oxr_roles.h"
 
@@ -178,7 +179,7 @@ oxr_xrAttachSessionActionSets(XrSession session, const XrSessionActionSetsAttach
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, bindInfo, XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO);
 
-	if (sess->act_set_attachments != NULL) {
+	if (oxr_session_action_context_has_attached_act_sets(&sess->action_context)) {
 		return oxr_error(&log, XR_ERROR_ACTIONSETS_ALREADY_ATTACHED,
 		                 "(session) has already had action sets "
 		                 "attached, can only attach action sets once.");
@@ -206,6 +207,8 @@ oxr_xrSuggestInteractionProfileBindings(XrInstance instance,
 
 	struct oxr_instance *inst;
 	struct oxr_logger log;
+	XrResult ret;
+
 	OXR_VERIFY_INSTANCE_AND_INIT_LOG(&log, instance, inst, "xrSuggestInteractionProfileBindings");
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, suggestedBindings, XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING);
 
@@ -219,9 +222,10 @@ oxr_xrSuggestInteractionProfileBindings(XrInstance instance,
 	const char *ip_str = NULL;
 	size_t ip_length = 0;
 
-	XrResult ret = oxr_path_get_string(&log, inst, ip, &ip_str, &ip_length);
+	ret = oxr_path_store_get_string(&inst->path_store, ip, &ip_str, &ip_length);
 	if (ret != XR_SUCCESS) {
-		oxr_error(&log, ret, "(suggestedBindings->countSuggestedBindings == 0x%08" PRIx64 ") invalid path", ip);
+		return oxr_error(&log, ret, "(suggestedBindings->interactionProfile == 0x%08" PRIx64 ") invalid path",
+		                 ip);
 	}
 
 	// Used in the loop that verifies the suggested bindings paths.
@@ -292,7 +296,7 @@ oxr_xrSuggestInteractionProfileBindings(XrInstance instance,
 			                 i, act->act_set->data->name, act->data->name);
 		}
 
-		ret = oxr_path_get_string(&log, inst, s->binding, &str, &length);
+		ret = oxr_path_store_get_string(&inst->path_store, s->binding, &str, &length);
 		if (ret != XR_SUCCESS) {
 			return oxr_error(&log, XR_ERROR_PATH_INVALID,
 			                 "(suggestedBindings->suggestedBindings[%zu]->"
@@ -367,7 +371,13 @@ oxr_xrSuggestInteractionProfileBindings(XrInstance instance,
 	 * Everything verified.
 	 */
 
-	return oxr_action_suggest_interaction_profile_bindings(&log, inst, suggestedBindings, &dpad_state);
+	return oxr_action_suggest_interaction_profile_bindings( //
+	    &log,                                               //
+	    &inst->path_store,                                  //
+	    &inst->path_cache,                                  //
+	    inst->action_context,                               //
+	    suggestedBindings,                                  //
+	    &dpad_state);                                       //
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -417,8 +427,18 @@ oxr_xrGetCurrentInteractionProfile(XrSession session,
 		                 str);
 	}
 
-	/* XXX: How do we return XR_SESSION_LOSS_PENDING here? */
-	return oxr_action_get_current_interaction_profile(&log, sess, topLevelUserPath, interactionProfile);
+	OXR_SESSION_CHECK_ATTACHED_AND_RET(sess, &log);
+
+	XrResult ret = oxr_action_get_current_interaction_profile( //
+	    &log,                                                  //
+	    &inst->path_cache,                                     //
+	    &sess->action_context,                                 //
+	    topLevelUserPath,                                      //
+	    interactionProfile);                                   //
+	if (ret == XR_SUCCESS) {
+		return oxr_session_success_result(sess);
+	}
+	return ret;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -440,10 +460,7 @@ oxr_xrGetInputSourceLocalizedName(XrSession session,
 	// Short hand.
 	inst = sess->sys->inst;
 
-	if (sess->act_set_attachments == NULL) {
-		return oxr_error(&log, XR_ERROR_ACTIONSET_NOT_ATTACHED,
-		                 "ActionSet(s) have not been attached to this session");
-	}
+	OXR_SESSION_CHECK_ATTACHED_AND_RET(sess, &log);
 
 	if (getInfo->sourcePath == XR_NULL_PATH) {
 		return oxr_error(&log, XR_ERROR_PATH_INVALID,
@@ -470,8 +487,19 @@ oxr_xrGetInputSourceLocalizedName(XrSession session,
 		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "(getInfo->whichComponents == 0) cannot be zero");
 	}
 
-	return oxr_action_get_input_source_localized_name(&log, sess, getInfo, bufferCapacityInput, bufferCountOutput,
-	                                                  buffer);
+	XrResult ret = oxr_action_get_input_source_localized_name( //
+	    &log,                                                  //
+	    &inst->path_store,                                     //
+	    &sess->action_context,                                 //
+	    getInfo,                                               //
+	    bufferCapacityInput,                                   //
+	    bufferCountOutput,                                     //
+	    buffer);                                               //
+	if (ret == XR_SUCCESS) {
+		return oxr_session_success_result(sess);
+	}
+
+	return ret;
 }
 
 
@@ -489,38 +517,45 @@ oxr_xrCreateActionSet(XrInstance instance, const XrActionSetCreateInfo *createIn
 	struct oxr_instance_action_context *inst_context = NULL;
 	struct oxr_action_set *act_set = NULL;
 	struct oxr_instance *inst = NULL;
-	struct u_hashset_item *d = NULL;
 	struct oxr_logger log;
-	int h_ret;
+	bool has_name = false;
+	bool has_loc = false;
 	XrResult ret;
+
 	OXR_VERIFY_INSTANCE_AND_INIT_LOG(&log, instance, inst, "xrCreateActionSet");
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, createInfo, XR_TYPE_ACTION_SET_CREATE_INFO);
 	OXR_VERIFY_ARG_NOT_NULL(&log, actionSet);
 	OXR_VERIFY_ARG_SINGLE_LEVEL_FIXED_LENGTH_PATH(&log, createInfo->actionSetName);
 	OXR_VERIFY_ARG_LOCALIZED_NAME(&log, createInfo->localizedActionSetName);
 
+
 	/*
 	 * Action context.
 	 */
 
-	inst_context = &inst->action_context;
+	inst_context = inst->action_context;
 
 
 	/*
 	 * Dup checks.
 	 */
 
-	h_ret = u_hashset_find_c_str(inst_context->action_sets.name_store, createInfo->actionSetName, &d);
-	if (h_ret >= 0) {
+	ret = oxr_pair_hashset_has_name_and_loc( //
+	    &inst_context->action_sets,          //
+	    createInfo->actionSetName,           //
+	    createInfo->localizedActionSetName,  //
+	    &has_name,                           //
+	    &has_loc);                           //
+	if (ret != XR_SUCCESS) {
+		return oxr_error(&log, ret, "Failed to validate name and localized name");
+	}
+	if (has_name) {
 		return oxr_error(&log, XR_ERROR_NAME_DUPLICATED, "(createInfo->actionSetName == '%s') is duplicated",
 		                 createInfo->actionSetName);
 	}
-
-	h_ret = u_hashset_find_c_str(inst_context->action_sets.loc_store, createInfo->localizedActionSetName, &d);
-	if (h_ret >= 0) {
+	if (has_loc) {
 		return oxr_error(&log, XR_ERROR_LOCALIZED_NAME_DUPLICATED,
-		                 "(createInfo->localizedActionSetName == '%s') "
-		                 "is duplicated",
+		                 "(createInfo->localizedActionSetName == '%s') is duplicated",
 		                 createInfo->localizedActionSetName);
 	}
 
@@ -564,11 +599,11 @@ oxr_xrCreateAction(XrActionSet actionSet, const XrActionCreateInfo *createInfo, 
 	OXR_TRACE_MARKER();
 
 	struct oxr_action_set *act_set;
-	struct u_hashset_item *d = NULL;
 	struct oxr_action *act = NULL;
 	struct oxr_logger log;
+	bool has_name = false;
+	bool has_loc = false;
 	XrResult ret;
-	int h_ret;
 
 	OXR_VERIFY_ACTIONSET_AND_INIT_LOG(&log, actionSet, act_set, "xrCreateAction");
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, createInfo, XR_TYPE_ACTION_CREATE_INFO);
@@ -594,17 +629,22 @@ oxr_xrCreateAction(XrActionSet actionSet, const XrActionCreateInfo *createInfo, 
 	 * Dup checks.
 	 */
 
-	h_ret = u_hashset_find_c_str(act_set->data->actions.name_store, createInfo->actionName, &d);
-	if (h_ret >= 0) {
+	ret = oxr_pair_hashset_has_name_and_loc( //
+	    &act_set->data->actions,             //
+	    createInfo->actionName,              //
+	    createInfo->localizedActionName,     //
+	    &has_name,                           //
+	    &has_loc);                           //
+	if (ret != XR_SUCCESS) {
+		return oxr_error(&log, ret, "Failed to validate name and localized name");
+	}
+	if (has_name) {
 		return oxr_error(&log, XR_ERROR_NAME_DUPLICATED, "(createInfo->actionName == '%s') is duplicated",
 		                 createInfo->actionName);
 	}
-
-	h_ret = u_hashset_find_c_str(act_set->data->actions.loc_store, createInfo->localizedActionName, &d);
-	if (h_ret >= 0) {
+	if (has_loc) {
 		return oxr_error(&log, XR_ERROR_LOCALIZED_NAME_DUPLICATED,
-		                 "(createInfo->localizedActionName == '%s') "
-		                 "is duplicated",
+		                 "(createInfo->localizedActionName == '%s') is duplicated",
 		                 createInfo->localizedActionName);
 	}
 
@@ -768,11 +808,7 @@ oxr_xrEnumerateBoundSourcesForAction(XrSession session,
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, enumerateInfo, XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO);
 	OXR_VERIFY_ACTION_NOT_NULL(&log, enumerateInfo->action, act);
 
-	if (sess->act_set_attachments == NULL) {
-		return oxr_error(&log, XR_ERROR_ACTIONSET_NOT_ATTACHED,
-		                 "(session) xrAttachSessionActionSets has not "
-		                 "been called on this session.");
-	}
+	OXR_SESSION_CHECK_ATTACHED_AND_RET(sess, &log);
 
 	return oxr_action_enumerate_bound_sources(&log, sess, act->act_key, sourceCapacityInput, sourceCountOutput,
 	                                          sources);
@@ -899,7 +935,7 @@ oxr_xrGetDeviceSampleRateFB(XrSession session,
 	// get the attached action
 	struct oxr_action_attachment *act_attached = NULL;
 
-	oxr_session_get_action_attachment(sess, act->act_key, &act_attached);
+	oxr_session_attached_actions_find(&sess->attached_actions, act->act_key, &act_attached);
 	if (act_attached == NULL) {
 		return oxr_error(&log, XR_ERROR_ACTIONSET_NOT_ATTACHED, "Action has not been attached to this session");
 	}
