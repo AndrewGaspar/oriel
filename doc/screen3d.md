@@ -124,7 +124,8 @@ window is on, and `s3d_view_setup::size_m` would come with the eyes.
 - The page with the eyes only reaches so far ahead, 40 ms with `hypxr-eyes` as it is.
   For a picture that is shown later than that the driver uses the newest eyes there
   are, so the views of a moving viewer lag. A game that needs more than about 30 ms
-  from `xrWaitFrame` to the screen gets there. A tracker with a longer horizon helps.
+  from `xrWaitFrame` to the screen gets there. A tracker with a longer horizon helps
+  (`hypxr-eyes --horizon 80`). The service's log says so once when it happens.
 - The window's frames never wait for an app. When a picture is not done in time, on
   the CPU or the GPU, the last complete one is shown again, always both eyes from
   the same picture.

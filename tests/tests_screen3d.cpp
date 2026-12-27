@@ -278,6 +278,19 @@ TEST_CASE("screen3d_eyes_page")
 		CHECK(s.becomes(t0 - 50 * MS, [](const s3d_eyes &e) { return near(e.left.x, -0.03f); }));
 		CHECK(s.becomes(t0 + 50 * MS, [](const s3d_eyes &e) { return near(e.left.x, 0.07f); }));
 
+		// A still viewer doesn't move at all, not even by a rounding error.
+		w.write(0.1f, t0 + 15 * MS);
+		REQUIRE(s.becomes(t0 + 15 * MS, [](const s3d_eyes &e) { return near(e.left.x, 0.07f); }));
+		REQUIRE(s3d_eye_source_get_eyes(s.source, t0 + 10 * MS, &eyes));
+		const struct s3d_eyes still = eyes;
+		int moved = 0;
+		for (int64_t at = t0 + 10 * MS; at < t0 + 15 * MS; at += MS / 200) {
+			REQUIRE(s3d_eye_source_get_eyes(s.source, at, &eyes));
+			moved += std::memcmp(&eyes.left, &still.left, sizeof(eyes.left)) != 0 ||
+			         std::memcmp(&eyes.right, &still.right, sizeof(eyes.right)) != 0;
+		}
+		CHECK(moved == 0);
+
 		// The tracker loses the viewer, who stays where they were.
 		w.write(0.1f, t0 + 20 * MS, false);
 		CHECK(s.becomes(t0 + 20 * MS, [](const s3d_eyes &e) { return !e.tracked && near(e.left.x, 0.07f); }));

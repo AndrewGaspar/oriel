@@ -65,6 +65,9 @@ struct eyes_page_source
 
 	//! The samples are from an earlier writer, whose times have nothing to do with those of the next one.
 	bool stale;
+
+	//! Has said that the tracker doesn't predict far enough.
+	bool said_short;
 };
 
 /*!
@@ -283,14 +286,21 @@ follow_page(void *ptr)
  *
  */
 
+//! Unlike @ref m_vec3_lerp this returns exactly the same position for two equal ones: a still viewer stays still.
+static struct xrt_vec3
+between(struct xrt_vec3 from, struct xrt_vec3 to, float t)
+{
+	return m_vec3_add(from, m_vec3_mul_scalar(m_vec3_sub(to, from), t));
+}
+
 static struct s3d_eyes
 interpolate(const struct s3d_eyes *a, const struct s3d_eyes *b, int64_t at_time_ns)
 {
 	const float t = (float)((double)(at_time_ns - a->time_ns) / (double)(b->time_ns - a->time_ns));
 
 	return (struct s3d_eyes){
-	    .left = m_vec3_lerp(a->left, b->left, t),
-	    .right = m_vec3_lerp(a->right, b->right, t),
+	    .left = between(a->left, b->left, t),
+	    .right = between(a->right, b->right, t),
 	    .time_ns = at_time_ns,
 	    .tracked = a->tracked && b->tracked,
 	};
@@ -317,6 +327,16 @@ eyes_page_get_eyes(struct s3d_eye_source *source, int64_t at_time_ns, struct s3d
 				break;
 			}
 			*out_eyes = *before;
+		}
+
+		const int64_t beyond_ns = at_time_ns - src->samples[newest % SAMPLE_COUNT].time_ns;
+		if (out_eyes->tracked && src->connected && beyond_ns > U_TIME_1MS_IN_NS && !src->said_short) {
+			src->said_short = true;
+			PAGE_WARN(
+			    src,
+			    "A picture is for %.1f ms after the tracker's latest prediction. It gets the eyes of then, "
+			    "and lags if the viewer moves. The tracker should predict further ahead.",
+			    time_ns_to_ms_f(beyond_ns));
 		}
 
 		if (!src->connected || os_monotonic_get_ns() - src->arrived_ns > SILENT_NS) {
