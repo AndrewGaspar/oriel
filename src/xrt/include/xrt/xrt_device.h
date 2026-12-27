@@ -145,6 +145,29 @@ struct xrt_device_compositor_mode
 };
 
 /*!
+ * The views look through a screen that stands still, like a 3D monitor. Each view covers exactly the screen, so its
+ * field of view changes when the viewer moves, and a picture made for one position of the viewer must not be
+ * reprojected to another: that would slide the picture over the screen.
+ *
+ * @ingroup xrt_iface
+ */
+struct xrt_fixed_screen
+{
+	//! Clear for a headset, the rest is not set then.
+	bool active;
+
+	//! Centre of the picture in the space of the device, +Z to the viewer, and its size there.
+	struct xrt_pose pose;
+	struct xrt_vec2 size;
+
+	//! Size of the real glass in metres.
+	struct xrt_vec2 physical_size_m;
+
+	//! Size of the screen in pixels, both views together.
+	struct xrt_size pixels;
+};
+
+/*!
  * All of the device components that deals with interfacing to a users head.
  *
  * HMD is probably a bad name for the future but for now will have to do.
@@ -215,6 +238,8 @@ struct xrt_hmd_parts
 		//! distortion is subject to the field of view
 		struct xrt_fov fov[XRT_MAX_VIEWS];
 	} distortion;
+
+	struct xrt_fixed_screen fixed_screen;
 };
 
 /*!

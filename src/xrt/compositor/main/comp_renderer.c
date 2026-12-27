@@ -1124,12 +1124,15 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	comp_target_update_timings(ct);
 
-	// Hardcoded for now.
 	const uint32_t view_count = c->nr.view_count;
-	enum comp_target_fov_source fov_source = COMP_TARGET_FOV_SOURCE_DISTORTION;
+
+	// The lenses of a headset have a fixed field of view, a screen has the one that the viewer sees it with.
+	const bool fixed_screen = c->xdev->hmd->fixed_screen.active;
+	enum comp_target_fov_source fov_source =
+	    fixed_screen ? COMP_TARGET_FOV_SOURCE_DEVICE_VIEWS : COMP_TARGET_FOV_SOURCE_DISTORTION;
 
 	bool fast_path = c->base.frame_params.one_projection_layer_fast_path;
-	bool do_timewarp = !c->debug.atw_off;
+	bool do_timewarp = !c->debug.atw_off && !fixed_screen;
 
 	// Consistency check.
 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);

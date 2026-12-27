@@ -182,6 +182,10 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 	s->client_gpu_name = debug_get_option_client_gpu();
 	s->desired_mode = debug_get_num_option_desired_mode();
 	s->viewport_scale = debug_get_num_option_scale_percentage() / 100.0;
+	if (xdev->hmd->fixed_screen.active) {
+		// The extra pixels make up for lens distortion and reprojection, neither of which a screen has.
+		s->viewport_scale = 1.0;
+	}
 
 
 	s->nvidia_display = debug_get_option_nvidia_display();
