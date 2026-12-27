@@ -81,6 +81,38 @@ void
 chl_frame_state_fini(struct chl_frame_state *state);
 
 
+/*!
+ * Takes over the images in @p layers that were rendered on another GPU, does
+ * nothing for all others. The client releases such an image to a foreign queue
+ * family, this is the matching acquire that makes the pixels visible here.
+ *
+ * To be recorded before the first use of the images. Follow up with
+ * @ref chl_release_cross_device_images after the last, since the same image is
+ * used again if the client doesn't deliver a new frame in time.
+ *
+ * @ingroup comp_util
+ */
+void
+chl_acquire_cross_device_images(struct vk_bundle *vk,
+                                VkCommandBuffer cmd,
+                                VkPipelineStageFlags sample_stage,
+                                const struct comp_layer *layers,
+                                uint32_t layer_count);
+
+/*!
+ * Puts the images back into the state that the client left them in.
+ *
+ * @see chl_acquire_cross_device_images
+ * @ingroup comp_util
+ */
+void
+chl_release_cross_device_images(struct vk_bundle *vk,
+                                VkCommandBuffer cmd,
+                                VkPipelineStageFlags sample_stage,
+                                const struct comp_layer *layers,
+                                uint32_t layer_count);
+
+
 /*
  *
  * Graphics.
@@ -151,12 +183,20 @@ chl_frame_state_gfx_default_pipeline(struct chl_frame_state *frame_state,
 	// Start the compute pipeline.
 	render_gfx_begin(render);
 
+	struct vk_bundle *vk = render->r->vk;
+	VkCommandBuffer cmd = render->r->cmd;
+	const VkPipelineStageFlags sample_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+
+	chl_acquire_cross_device_images(vk, cmd, sample_stage, layers, layer_count);
+
 	// Build the command buffer.
 	comp_render_gfx_dispatch( //
 	    render,               //
 	    layers,               //
 	    layer_count,          //
 	    &frame_state->data);  //
+
+	chl_release_cross_device_images(vk, cmd, sample_stage, layers, layer_count);
 
 	// Make the command buffer submittable.
 	render_gfx_end(render);
@@ -234,12 +274,20 @@ chl_frame_state_cs_default_pipeline(struct chl_frame_state *frame_state,
 	// Start the compute pipeline.
 	render_compute_begin(render);
 
+	struct vk_bundle *vk = render->r->vk;
+	VkCommandBuffer cmd = render->r->cmd;
+	const VkPipelineStageFlags sample_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
+	chl_acquire_cross_device_images(vk, cmd, sample_stage, layers, layer_count);
+
 	// Build the command buffer.
 	comp_render_cs_dispatch( //
 	    render,              //
 	    layers,              //
 	    layer_count,         //
 	    &frame_state->data); //
+
+	chl_release_cross_device_images(vk, cmd, sample_stage, layers, layer_count);
 
 	// Make the command buffer submittable.
 	render_compute_end(render);

@@ -11,7 +11,148 @@
  * @ingroup comp_util
  */
 
+#include "vk/vk_compositor_flags.h"
+
 #include "comp_high_level_render.h"
+#include "comp_layer_accum.h"
+#include "comp_swapchain.h"
+
+
+/*
+ *
+ * Images from another GPU
+ *
+ */
+
+//! Images that already have a barrier, the same one can be used by any number of layers.
+struct cross_device_images
+{
+	VkImage handles[XRT_MAX_LAYERS * XRT_MAX_VIEWS];
+	uint32_t count;
+};
+
+static void
+transfer_cross_device_image(struct vk_bundle *vk,
+                            VkCommandBuffer cmd,
+                            VkPipelineStageFlags sample_stage,
+                            bool acquire,
+                            struct xrt_swapchain *xsc,
+                            uint32_t image_index,
+                            struct cross_device_images *done)
+{
+	const struct comp_swapchain *sc = (const struct comp_swapchain *)xsc;
+	if (sc == NULL || !sc->vkic.info.cross_device || image_index >= sc->vkic.image_count) {
+		return;
+	}
+
+	VkImage image = sc->vkic.images[image_index].handle;
+	for (uint32_t i = 0; i < done->count; i++) {
+		if (done->handles[i] == image) {
+			return;
+		}
+	}
+	assert(done->count < ARRAY_SIZE(done->handles));
+	done->handles[done->count++] = image;
+
+	const VkFormat format = (VkFormat)sc->vkic.info.format;
+	const uint32_t ours = vk->main_queue->family_index;
+	const uint32_t foreign =
+	    vk->has_EXT_queue_family_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
+
+	// Same layouts as in the client's release, both halves of a transfer have to name the same two.
+	const VkImageLayout client_layout = vk_csci_get_barrier_optimal_layout(format);
+	const VkImageLayout sample_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	const VkImageMemoryBarrier barrier = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+	    .srcAccessMask = 0,
+	    .dstAccessMask = acquire ? VK_ACCESS_SHADER_READ_BIT : 0,
+	    .oldLayout = acquire ? client_layout : sample_layout,
+	    .newLayout = acquire ? sample_layout : client_layout,
+	    .srcQueueFamilyIndex = acquire ? foreign : ours,
+	    .dstQueueFamilyIndex = acquire ? ours : foreign,
+	    .image = image,
+	    .subresourceRange =
+	        {
+	            .aspectMask = vk_csci_get_barrier_aspect_mask(format),
+	            .baseMipLevel = 0,
+	            .levelCount = VK_REMAINING_MIP_LEVELS,
+	            .baseArrayLayer = 0,
+	            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+	        },
+	};
+
+	vk->vkCmdPipelineBarrier(                                          //
+	    cmd,                                                           // commandBuffer
+	    acquire ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : sample_stage,    // srcStageMask
+	    acquire ? sample_stage : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // dstStageMask
+	    0,                                                             // dependencyFlags
+	    0,                                                             // memoryBarrierCount
+	    NULL,                                                          // pMemoryBarriers
+	    0,                                                             // bufferMemoryBarrierCount
+	    NULL,                                                          // pBufferMemoryBarriers
+	    1,                                                             // imageMemoryBarrierCount
+	    &barrier);                                                     // pImageMemoryBarriers
+}
+
+static void
+transfer_cross_device_images(struct vk_bundle *vk,
+                             VkCommandBuffer cmd,
+                             VkPipelineStageFlags sample_stage,
+                             bool acquire,
+                             const struct comp_layer *layers,
+                             uint32_t layer_count)
+{
+	struct cross_device_images done;
+	done.count = 0;
+
+#define TRANSFER(XSC, SUB) transfer_cross_device_image(vk, cmd, sample_stage, acquire, XSC, (SUB).image_index, &done)
+
+	for (uint32_t i = 0; i < layer_count; i++) {
+		const struct comp_layer *layer = &layers[i];
+		const struct xrt_layer_data *data = &layer->data;
+
+		switch (data->type) {
+		case XRT_LAYER_PROJECTION:
+			for (uint32_t v = 0; v < data->view_count; v++) {
+				TRANSFER(comp_layer_get_swapchain(layer, v), data->proj.v[v].sub);
+			}
+			break;
+		case XRT_LAYER_PROJECTION_DEPTH:
+			// The depth images are not read.
+			for (uint32_t v = 0; v < data->view_count; v++) {
+				TRANSFER(comp_layer_get_swapchain(layer, v), data->depth.v[v].sub);
+			}
+			break;
+		case XRT_LAYER_QUAD: TRANSFER(comp_layer_get_swapchain(layer, 0), data->quad.sub); break;
+		case XRT_LAYER_CYLINDER: TRANSFER(comp_layer_get_swapchain(layer, 0), data->cylinder.sub); break;
+		case XRT_LAYER_EQUIRECT2: TRANSFER(comp_layer_get_swapchain(layer, 0), data->equirect2.sub); break;
+		default: break; // Not drawn by the pipelines either.
+		}
+	}
+
+#undef TRANSFER
+}
+
+void
+chl_acquire_cross_device_images(struct vk_bundle *vk,
+                                VkCommandBuffer cmd,
+                                VkPipelineStageFlags sample_stage,
+                                const struct comp_layer *layers,
+                                uint32_t layer_count)
+{
+	transfer_cross_device_images(vk, cmd, sample_stage, true, layers, layer_count);
+}
+
+void
+chl_release_cross_device_images(struct vk_bundle *vk,
+                                VkCommandBuffer cmd,
+                                VkPipelineStageFlags sample_stage,
+                                const struct comp_layer *layers,
+                                uint32_t layer_count)
+{
+	transfer_cross_device_images(vk, cmd, sample_stage, false, layers, layer_count);
+}
 
 
 /*
