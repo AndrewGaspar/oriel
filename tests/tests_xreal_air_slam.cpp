@@ -609,6 +609,39 @@ TEST_CASE("xreal_air_presence")
 		CHECK(xreal_air_presence_set(&p, true, 1200 * MS));
 		CHECK(xreal_air_presence_get(&p, 2000 * MS, debounce));
 	}
+
+	SECTION("Flapping faster than the debounce holds the last state until it settles")
+	{
+		const bool worn = GENERATE(true, false);
+		CAPTURE(worn);
+		xreal_air_presence_init(&p, worn);
+
+		// 10 s of edges every 100 ms, ending on the opposite state.
+		bool on = worn;
+		int64_t t = 1000 * MS;
+		for (int i = 0; i < 101; i++, t += 100 * MS) {
+			on = !on;
+			CHECK(xreal_air_presence_set(&p, on, t));
+			CHECK(xreal_air_presence_get(&p, t, debounce) == worn);
+			CHECK(xreal_air_presence_get(&p, t + 99 * MS, debounce) == worn);
+		}
+		t -= 100 * MS;
+		CHECK(xreal_air_presence_get(&p, t + 399 * MS, debounce) == worn);
+		CHECK(xreal_air_presence_get(&p, t + 400 * MS, debounce) == !worn);
+	}
+
+	SECTION("A device that goes quiet keeps its last state")
+	{
+		const bool worn = GENERATE(true, false);
+		CAPTURE(worn);
+		xreal_air_presence_init(&p, !worn);
+		CHECK(xreal_air_presence_set(&p, worn, 1000 * MS));
+
+		// Nobody asks for hours, then the first answer is already right.
+		const int64_t hours = 5 * 3600 * 1000 * MS;
+		CHECK(xreal_air_presence_get(&p, hours, debounce) == worn);
+		CHECK(xreal_air_presence_get(&p, 2 * hours, debounce) == worn);
+	}
 }
 
 //! A 30 Hz pose stream fed to a guard, with the pose query at a fixed latency after each pose.
