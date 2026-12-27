@@ -205,3 +205,37 @@ TEST_CASE("pacing_screen_inexact_reports")
 		last = f.display;
 	}
 }
+
+//! An app whose frames take longer than a period on the GPU, but overlap. Returns the period that it is asked for.
+static int64_t
+overlapping_app_period(xrt_result_t (*create)(struct u_pacing_app_factory **))
+{
+	struct u_pacing_app_factory *upaf = nullptr;
+	REQUIRE(create(&upaf) == XRT_SUCCESS);
+	struct u_pacing_app *upa = nullptr;
+	u_paf_create(upaf, &upa);
+	REQUIRE(upa != nullptr);
+
+	int64_t period = 0;
+	for (int i = 0; i < 200; i++) {
+		const int64_t now = START + i * LIMIT_60;
+		u_pa_info(upa, now + 10 * MS, LIMIT_60, 10 * MS);
+
+		int64_t id = 0, wake_up = 0, display = 0;
+		u_pa_predict(upa, now, &id, &wake_up, &display, &period);
+		u_pa_mark_point(upa, id, U_TIMING_POINT_WAKE_UP, now);
+		u_pa_mark_point(upa, id, U_TIMING_POINT_BEGIN, now);
+		u_pa_mark_delivered(upa, id, now + 4 * MS, display);
+		u_pa_mark_gpu_done(upa, id, now + 22 * MS);
+	}
+
+	u_pa_destroy(&upa);
+	u_paf_destroy(&upaf);
+	return period;
+}
+
+TEST_CASE("pacing_app_overlapping_frames")
+{
+	CHECK(overlapping_app_period(u_pa_factory_create) == 2 * LIMIT_60);
+	CHECK(overlapping_app_period(u_pa_factory_create_full_rate) == LIMIT_60);
+}

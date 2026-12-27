@@ -122,6 +122,9 @@ struct pacing_app
 	//! Id for this session.
 	int64_t session_id;
 
+	//! See @ref u_pa_factory_create_full_rate.
+	bool full_rate;
+
 	struct u_pa_frame frames[FRAME_COUNT];
 	uint32_t current_frame;
 	uint32_t next_frame;
@@ -299,7 +302,7 @@ calc_app_period(const struct pacing_app *pa, int64_t display_period_ns)
 	 * depends on it's total frame time. Or we try to use the minimal frame
 	 * period, aka the compositor's frame period. This will use more power.
 	 */
-	if (debug_get_bool_option_use_min_frame_period()) {
+	if (pa->full_rate || debug_get_bool_option_use_min_frame_period()) {
 		return app_period_ns;
 	}
 
@@ -744,7 +747,7 @@ pa_destroy(struct u_pacing_app *upa)
 }
 
 static xrt_result_t
-pa_create(int64_t session_id, struct u_pacing_app **out_upa)
+pa_create(int64_t session_id, bool full_rate, struct u_pacing_app **out_upa)
 {
 	struct pacing_app *pa = U_TYPED_CALLOC(struct pacing_app);
 	pa->base.predict = pa_predict;
@@ -757,6 +760,7 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
 	pa->base.info = pa_info;
 	pa->base.destroy = pa_destroy;
 	pa->session_id = session_id;
+	pa->full_rate = full_rate;
 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;
 	pa->app.draw_time_ns = U_TIME_1MS_IN_NS * 2;
 
@@ -799,12 +803,18 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
  *
  */
 
+struct pacing_app_factory
+{
+	struct u_pacing_app_factory base;
+	bool full_rate;
+};
+
 static xrt_result_t
 paf_create(struct u_pacing_app_factory *upaf, struct u_pacing_app **out_upa)
 {
 	static int64_t session_id_gen = 0; // For now until global session id is introduced.
 
-	return pa_create(session_id_gen++, out_upa);
+	return pa_create(session_id_gen++, ((struct pacing_app_factory *)upaf)->full_rate, out_upa);
 }
 
 static void
@@ -820,14 +830,27 @@ paf_destroy(struct u_pacing_app_factory *upaf)
  *
  */
 
+static xrt_result_t
+create_factory(bool full_rate, struct u_pacing_app_factory **out_upaf)
+{
+	struct pacing_app_factory *paf = U_TYPED_CALLOC(struct pacing_app_factory);
+	paf->base.create = paf_create;
+	paf->base.destroy = paf_destroy;
+	paf->full_rate = full_rate;
+
+	*out_upaf = &paf->base;
+
+	return XRT_SUCCESS;
+}
+
 xrt_result_t
 u_pa_factory_create(struct u_pacing_app_factory **out_upaf)
 {
-	struct u_pacing_app_factory *upaf = U_TYPED_CALLOC(struct u_pacing_app_factory);
-	upaf->create = paf_create;
-	upaf->destroy = paf_destroy;
+	return create_factory(false, out_upaf);
+}
 
-	*out_upaf = upaf;
-
-	return XRT_SUCCESS;
+xrt_result_t
+u_pa_factory_create_full_rate(struct u_pacing_app_factory **out_upaf)
+{
+	return create_factory(true, out_upaf);
 }

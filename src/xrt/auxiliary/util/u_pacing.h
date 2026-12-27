@@ -795,6 +795,19 @@ u_pc_screen_presented(struct u_pacing_compositor *upc, int64_t frame_id, int64_t
 xrt_result_t
 u_pa_factory_create(struct u_pacing_app_factory **out_upaf);
 
+/*!
+ * Like @ref u_pa_factory_create, but apps are always asked for a frame per display period.
+ *
+ * The other pacer halves the rate of an app as soon as a frame takes longer than one period from start to end. That is
+ * better for a headset, where reprojection fills in and even steps matter most. But a GPU can work on the end of one
+ * frame while the app starts the next, so such an app may well make the full rate, only with more latency.
+ *
+ * @ingroup aux_pacing
+ * @see u_pacing_app
+ */
+xrt_result_t
+u_pa_factory_create_full_rate(struct u_pacing_app_factory **out_upaf);
+
 
 #ifdef __cplusplus
 }

@@ -1336,7 +1336,8 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 
 	// Standard app pacer.
 	if (upaf == NULL) {
-		xret = u_pa_factory_create(&upaf);
+		xret = xdev->hmd->fixed_screen.active ? u_pa_factory_create_full_rate(&upaf)
+		                                      : u_pa_factory_create(&upaf);
 		if (xret != XRT_SUCCESS || upaf == NULL) {
 			COMP_ERROR(c, "Failed to create app pacing factory");
 			goto error;
