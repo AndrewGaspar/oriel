@@ -29,6 +29,7 @@
 #include "os/os_time.h"
 
 #include "util/u_debug.h"
+#include "util/u_device.h"
 #include "util/u_misc.h"
 #include "util/u_time.h"
 #include "util/u_visibility_mask.h"
@@ -492,21 +493,12 @@ oxr_session_begin(struct oxr_logger *log, struct oxr_session *sess, const XrSess
 
 #ifdef OXR_HAVE_EXT_user_presence
 	struct xrt_device *xdev = GET_STATIC_XDEV_BY_ROLE(sess->sys, head);
-	if (extensions->EXT_user_presence && xdev->supported.presence && xdev->inputs) {
-		for (size_t i = 0; i < xdev->input_count; ++i) {
-			struct xrt_input *input = &xdev->inputs[i];
-			if (input->name != XRT_INPUT_GENERIC_HEAD_DETECT) {
-				continue;
-			}
-
-			// On init we only have the name, so trigger a sync of the inputs.
-			xrt_result_t xret = xrt_device_update_inputs(xdev);
-			OXR_CHECK_XRET(log, sess, xret, xrt_device_update_inputs);
-
-			// Remember it, or a change before the first event poll is missed.
-			sess->presence = input->value.boolean;
+	if (extensions->EXT_user_presence && xdev->supported.presence) {
+		// Remember it, or a change before the first event poll is missed.
+		xrt_result_t xret = u_device_get_presence(xdev, &sess->presence);
+		if (xret != XRT_ERROR_NOT_IMPLEMENTED) {
+			OXR_CHECK_XRET(log, sess, xret, u_device_get_presence);
 			oxr_event_push_XrEventDataUserPresenceChangedEXT(log, sess, sess->presence);
-			break;
 		}
 	}
 #endif
@@ -768,23 +760,16 @@ oxr_session_poll(struct oxr_logger *log, struct oxr_session *sess)
 	struct xrt_device *xdev = GET_STATIC_XDEV_BY_ROLE(sess->sys, head);
 	// Not before xrBeginSession, that always sends the state the session starts with.
 	const bool is_running = oxr_frame_sync_is_session_running(&sess->frame_sync);
-	if (sess->sys->inst->extensions.EXT_user_presence && is_running && xdev->supported.presence && xdev->inputs) {
-		for (size_t i = 0; i < xdev->input_count; ++i) {
-			struct xrt_input *input = &xdev->inputs[i];
-			if (input->name != XRT_INPUT_GENERIC_HEAD_DETECT) {
-				continue;
-			}
+	if (sess->sys->inst->extensions.EXT_user_presence && is_running && xdev->supported.presence) {
+		bool presence = sess->presence;
+		xrt_result_t xret = u_device_get_presence(xdev, &presence);
+		if (xret != XRT_ERROR_NOT_IMPLEMENTED) {
+			OXR_CHECK_XRET(log, sess, xret, u_device_get_presence);
+		}
 
-			// Make sure the presence input is updated.
-			xrt_result_t xret = xrt_device_update_inputs(xdev);
-			OXR_CHECK_XRET(log, sess, xret, xrt_device_update_inputs);
-
-			bool presence = input->value.boolean;
-			if (sess->presence != presence) {
-				oxr_event_push_XrEventDataUserPresenceChangedEXT(log, sess, presence);
-				sess->presence = presence;
-			}
-			break;
+		if (sess->presence != presence) {
+			oxr_event_push_XrEventDataUserPresenceChangedEXT(log, sess, presence);
+			sess->presence = presence;
 		}
 	}
 #endif // OXR_HAVE_EXT_user_presence

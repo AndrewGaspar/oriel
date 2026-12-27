@@ -1529,7 +1529,7 @@ struct oxr_session
 	 */
 	XrViewConfigurationType current_view_config_type;
 
-	//! State of the head's XRT_INPUT_GENERIC_HEAD_DETECT input, for oxr_poll_event.
+	//! User presence last sent to the application, for oxr_poll_event.
 	bool presence;
 
 	/*!

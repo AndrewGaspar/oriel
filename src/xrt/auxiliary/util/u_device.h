@@ -190,6 +190,33 @@ u_device_get_visibility_mask(struct xrt_device *xdev,
 
 /*
  *
+ * User presence.
+ *
+ */
+
+/*!
+ * Update the inputs of the device and read the user presence from its
+ * @ref XRT_INPUT_GENERIC_HEAD_DETECT input. May block on the driver.
+ *
+ * @return XRT_ERROR_NOT_IMPLEMENTED if the device has no such input.
+ *
+ * @ingroup aux_util
+ */
+xrt_result_t
+u_device_get_presence_from_inputs(struct xrt_device *xdev, bool *out_presence);
+
+/*!
+ * Get the user presence with @ref xrt_device::get_presence, or if the device
+ * does not implement it with @ref u_device_get_presence_from_inputs.
+ *
+ * @ingroup aux_util
+ */
+xrt_result_t
+u_device_get_presence(struct xrt_device *xdev, bool *out_presence);
+
+
+/*
+ *
  * No-op implementation of functions.
  *
  */

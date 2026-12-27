@@ -46,6 +46,12 @@ endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform tests_oxr_client_device)
 endif()
+if(XRT_FEATURE_OPENXR
+   AND XRT_FEATURE_OPENXR_HEADLESS
+   AND XRT_FEATURE_OPENXR_USER_PRESENCE
+	)
+	list(APPEND tests tests_oxr_presence)
+endif()
 if(XRT_HAVE_OPENGL
    AND XRT_HAVE_OPENGL_GLX
    AND XRT_HAVE_SDL2
@@ -153,6 +159,12 @@ if(XRT_FEATURE_OPENXR)
 	target_link_libraries(
 		tests_oxr_client_device PRIVATE st_oxr xrt-interfaces xrt-external-openxr
 		)
+endif()
+if(TARGET tests_oxr_presence)
+	target_link_libraries(
+		tests_oxr_presence PRIVATE st_oxr base xrt-interfaces xrt-external-openxr
+		)
+	set_tests_properties(tests_oxr_presence PROPERTIES TIMEOUT 60)
 endif()
 if(_have_opengl_test)
 	target_link_libraries(
