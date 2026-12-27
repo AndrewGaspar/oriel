@@ -16,8 +16,8 @@ and for the Samsung Odyssey 3D G90XF.
 
 ## Building
 
-The driver is off by default, and the other builds of Oriel do not change with
-it. It needs a socket of its own. HypXRland and others take Monado's
+The driver is off by default, and the devices of other builds behave as before.
+It needs a socket of its own. HypXRland and others take Monado's
 `monado_comp_ipc` for a headset that is there, so CMake refuses that name:
 
 ```sh
@@ -119,6 +119,9 @@ window is on, and `s3d_view_setup::size_m` would come with the eyes.
   longer than that from start to end, as long as they can overlap
   (@ref u_pa_factory_create_full_rate). The pacer learns from the reports
   of the desktop when the screen takes a frame and when it shows it.
+- After a slow frame, `xrWaitFrame` predicts up to a period further ahead for some
+  ten frames. On a busy machine that has made the views of a moving viewer miss the
+  viewer's real path by 0.0002 to 0.001 in that time, where 0.000002 is normal.
 - The window's frames never wait for an app. When a picture is not done in time, on
   the CPU or the GPU, the last complete one is shown again, always both eyes from
   the same picture.
