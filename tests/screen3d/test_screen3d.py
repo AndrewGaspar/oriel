@@ -98,9 +98,9 @@ def marker_error(found, view):
 
 def test_moving():
     at, amplitude, period = (0, 0.12, 0.65), 0.1, 4
-    # The last one has its pictures shown later than the tracker predicts by default, and a tracker that predicts further.
+    # The last one is asked for pictures further ahead than the tracker predicts by default, and has one that predicts further.
     for api, layout, late, horizon in (("d3d11", "sbs", 0, 40), ("d3d12", "two", 0, 40), ("d3d11", "sbs", 30, 100)):
-        name = f"{api}, {layout}" + (f", {late} ms later" if late else "")
+        name = f"{api}, {layout}" + (f", {late} ms further ahead" if late else "")
         print(f"moving: {name}")
         with Rig() as n:
             n.service(**({"SCREEN3D_COMP_TIME_MS": 6 + late} if late else {}))

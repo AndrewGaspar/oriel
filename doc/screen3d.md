@@ -68,7 +68,7 @@ the keyboard go to the game below.
 | `SCREEN3D_FRAME_LOG` | none | Write a line of CSV per frame of the window: number, time stamp of the app's picture, when handed over, when shown (0: never), refresh period; nanoseconds. A new time stamp is a new picture. Keep it in memory, say in `$XDG_RUNTIME_DIR`: the window waits for each write, and a disk that is busy with something else has held it up for a second. |
 | `XRT_COMPOSITOR_GPU` | first | GPU that draws the window, a DRM node or device UUID. Is not specific to this driver. |
 | `XRT_COMPOSITOR_CLIENT_GPU` | same | GPU that apps are told to use. |
-| `XRT_COMPOSITOR_CLIENT_GPU_RELAY` | on for a screen | Copy the images of apps on another GPU there, see "Two GPUs". |
+| `XRT_COMPOSITOR_CLIENT_GPU_RELAY` | on for a screen | Copy the images of apps on another GPU there, see "Two GPUs". `always` also does it with one GPU, for tests. |
 
 ## Views
 
