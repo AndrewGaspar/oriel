@@ -189,6 +189,43 @@ and arrive with wrong poses or not at all. An app can go around that by putting 
 quad layer first, anywhere under an opaque projection layer. This was seen with
 GE-Proton11-12.
 
+## On the real monitor
+
+`tests/screen3d/live` is for a person in front of a real 3D monitor with its eye
+tracker. `install.sh` copies the service, the runtime, the test programs and
+`live.py` to `~/.local/opt/oriel-screen3d`, so that a later build doesn't change what
+runs. Its header lists what it needs. Then, in a terminal on the HypXRland desktop:
+
+```sh
+~/.local/opt/oriel-screen3d/live.py --check             # what is missing or in the way
+~/.local/opt/oriel-screen3d/live.py scene               # in front of, on and behind the glass
+~/.local/opt/oriel-screen3d/live.py glass               # a chart that must not move or double
+~/.local/opt/oriel-screen3d/live.py windows             # a game's path: Windows, Proton, a container
+~/.local/opt/oriel-screen3d/live.py windows --gpu nvidia
+```
+
+`q` or Ctrl-C in the terminal ends it. It says what to look for. To compare:
+`--horizon 40|60|80` (how far ahead the tracker predicts) and
+`--eye 1920x2160|3840x2160`.
+
+- It finds the monitor by its description, and doesn't start if that sleeps, is not
+  in 3D mode or not at 60 Hz, or if a game, a headset, another service or another
+  `hypxr-eyes` is there, or nobody sits in front of it. What would have been a reason
+  not to start is one to end later. `--gpu nvidia` also refuses if XREAL glasses are plugged in, which
+  that GPU resets when it wakes up, or if other programs use the GPU.
+- The tag of the window is not enough without a `stereo` rule, so it adds one to the
+  running compositor, and again after a reload of the configuration. The rule has
+  `monitor = '... silent'`: otherwise the focus and the mouse would go to that monitor
+  with the window. HypXRland has no way to delete a rule, so at the end it is disabled.
+- A second process, the janitor, is told of everything before it exists. When the
+  script ends, however that happens, it stops the programs by their process ids,
+  disables the rule and removes the socket, the page with the eyes and the logs.
+- The result is in `~/.local/state/oriel-screen3d`: pictures per second, late frames
+  and those never shown, lead times, and how often the tracker lost the viewer and how
+  much its positions tremble. If something failed the logs are beside it.
+
+`test_live.sh` tests all that in the nested compositor with simulated eyes.
+
 ## Tests
 
 `tests_screen3d` has the views, the flags and the page with the eyes,
