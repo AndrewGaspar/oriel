@@ -1,0 +1,253 @@
+--- a/ModSample.cpp
++++ b/ModSample.cpp
+@@ -11,6 +11,10 @@
+ // Environment: MOD_LOG (a file), MOD_API (d3d11, d3d12), MOD_SIZE (1200x800), MOD_POPUP=1 (no title bar), MOD_GAME (present, vsync, stop:
+ // what the game does with its own swapchain once OpenXR runs), MOD_REGISTER=1 (see registerRuntime), MOD_EXTENSIONS (comma
+ // separated, enabled if there), MOD_PROBE=1 (try every extension and quit), MOD_RAW=1 (ask for XR_DXR_view_rig's raw eyes),
++// MOD_LAYOUT=sbs (one swapchain with both eyes side by side), MOD_EYE (1920x2160: size per eye instead of the recommended one),
++// MOD_QUADS=1 (a quad layer for each eye; 2: without a way around a fault of Proton), MOD_LOAD (rounds of a shader the game draws each frame, D3D11), MOD_FRAMES=1 (log every frame),
++// MOD_SCREEN=1 (ask for XR_ORIELX_fixed_screen), MOD_SESSIONS=N (start OpenXR anew after five frames, until the Nth session),
++// MOD_LATE=N:MS (the mod's thread sleeps MS in every Nth frame),
+ // MOD_RIG=H (XR_DXR_view_rig's display rig: the window as a portal H units high), MOD_SPACE (local, stage, view), MOD_LATE_DEVICE=1 (the OpenXR instance before the D3D device), MOD_START (frames before the mod starts), MOD_SECONDS (0: until closed).
+ 
+ #define WIN32_LEAN_AND_MEAN
+@@ -18,6 +22,7 @@
+ #include <windows.h>
+ #include <d3d11_1.h>
+ #include <d3d12.h>
++#include <d3dcompiler.h>
+ #include <dxgi1_4.h>
+ #include <unknwn.h>
+ 
+@@ -27,6 +32,7 @@
+ #include <openxr/openxr.h>
+ #include <openxr/openxr_platform.h>
+ #include <openxr/XR_DXR_view_rig.h>
++#include "XR_ORIELX_fixed_screen.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -141,7 +147,40 @@
+         need(SUCCEEDED(RES), "ResizeBuffers", RES);
+     }
+ 
++    // a stand-in for the game's own drawing
++    void drawLoad() {
++        static const int ROUNDS = std::atoi(env("MOD_LOAD", "0").c_str());
++        if (ROUNDS <= 0)
++            return;
++        if (!m_loadTarget) {
++            const std::string SOURCE = "float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1); }"
++                                       "float4 ps(float4 p : SV_Position) : SV_Target { float4 v = p; [loop] for (int i = 0; i < " +
++                std::to_string(ROUNDS) + "; ++i) v = sin(v * 1.7 + v.yzwx); return v; }";
++            const auto COMPILE = reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile")));
++            need(COMPILE, "D3DCompile");
++            ID3DBlob *v = nullptr, *p = nullptr;
++            COMPILE(SOURCE.data(), SOURCE.size(), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &v, nullptr);
++            COMPILE(SOURCE.data(), SOURCE.size(), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &p, nullptr);
++            need(v && p, "the load's shaders");
++            m_device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &m_loadVertex);
++            m_device->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &m_loadPixel);
++            const CD3D11_TEXTURE2D_DESC DESC(DXGI_FORMAT_R16G16B16A16_FLOAT, 1920, 2160, 1, 1, D3D11_BIND_RENDER_TARGET);
++            ID3D11Texture2D*            scene = nullptr;
++            m_device->CreateTexture2D(&DESC, nullptr, &scene);
++            m_device->CreateRenderTargetView(scene, nullptr, &m_loadTarget);
++        }
++        const D3D11_VIEWPORT PORT = {0, 0, 1920, 2160, 0, 1};
++        m_context->OMSetRenderTargets(1, &m_loadTarget, nullptr);
++        m_context->RSSetViewports(1, &PORT);
++        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        m_context->VSSetShader(m_loadVertex, nullptr, 0);
++        m_context->PSSetShader(m_loadPixel, nullptr, 0);
++        m_context->Draw(3, 0);
++        m_context->OMSetRenderTargets(0, nullptr, nullptr);
++    }
++
+     long presentGame(int frame, int width, int height) override {
++        drawLoad();
+         ID3D11Texture2D*        buffer = nullptr;
+         ID3D11RenderTargetView* view   = nullptr;
+         m_game->GetBuffer(0, IID_PPV_ARGS(&buffer));
+@@ -202,6 +241,9 @@
+     ID3D11DeviceContext*                              m_base    = nullptr;
+     ID3D11DeviceContext1*                             m_context = nullptr;
+     IDXGISwapChain1*                                  m_game    = nullptr;
++    ID3D11VertexShader*                               m_loadVertex = nullptr;
++    ID3D11PixelShader*                                m_loadPixel  = nullptr;
++    ID3D11RenderTargetView*                           m_loadTarget = nullptr;
+     std::vector<std::vector<ID3D11RenderTargetView*>> m_views;
+     XrGraphicsBindingD3D11KHR                         m_binding = {XR_TYPE_GRAPHICS_BINDING_D3D11_KHR, nullptr, nullptr};
+ };
+@@ -385,7 +427,8 @@
+             say("extension,%s,%u", name.c_str(), version);
+ 
+         std::vector<const char*> enabled = {api == "d3d12" ? XR_KHR_D3D12_ENABLE_EXTENSION_NAME : XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
+-        std::stringstream        wanted(env("MOD_EXTENSIONS") + (env("MOD_RAW") == "1" || !env("MOD_RIG").empty() ? "," XR_DXR_VIEW_RIG_EXTENSION_NAME : ""));
++        std::stringstream        wanted(env("MOD_EXTENSIONS") + (env("MOD_RAW") == "1" || !env("MOD_RIG").empty() ? "," XR_DXR_VIEW_RIG_EXTENSION_NAME : "") +
++                                        (env("MOD_SCREEN") == "1" ? "," XR_ORIELX_FIXED_SCREEN_EXTENSION_NAME : ""));
+         std::vector<std::string> names;
+         for (std::string name; std::getline(wanted, name, ',');)
+             if (m_offered.contains(name))
+@@ -489,6 +532,24 @@
+         return m_running;
+     }
+ 
++    int frames() const {
++        return m_frames;
++    }
++
++    // everything of OpenXR, in the order an app that quits properly has
++    void stop() {
++        for (const auto& s : m_swapchains)
++            if (s)
++                xrDestroySwapchain(s);
++        for (const auto& s : m_quadSwapchains)
++            if (s)
++                xrDestroySwapchain(s);
++        for (const auto& [type, space] : m_spaces)
++            xrDestroySpace(space);
++        const XrResult SESSION = xrDestroySession(m_session), INSTANCE = xrDestroyInstance(m_instance);
++        say("stopped,%d,%d,frames,%d", SESSION, INSTANCE, m_frames);
++    }
++
+     void poll() {
+         XrEventDataBuffer event = {};
+         event.type              = XR_TYPE_EVENT_DATA_BUFFER;
+@@ -517,34 +578,77 @@
+         const double BEFORE = milliseconds();
+         if (XR_FAILED(xrWaitFrame(m_session, nullptr, &state)) || XR_FAILED(xrBeginFrame(m_session, nullptr)))
+             return;
+-        g_waited += milliseconds() - BEFORE;
++        const double WOKE = milliseconds();
++        g_waited += WOKE - BEFORE;
++        static const auto LATE = env("MOD_LATE");
++        if (int every = 0, ms = 0; std::sscanf(LATE.c_str(), "%d:%d", &every, &ms) == 2 && m_frames % every == every - 1)
++            Sleep(ms);
+ 
+         std::array<XrView, 2> found = {};
+         found[0].type = found[1].type = XR_TYPE_VIEW;
+         XrViewDisplayRawDXR raw       = {};
+         raw.type                      = XR_TYPE_VIEW_DISPLAY_RAW_DXR;
+-        XrViewState            flags  = {XR_TYPE_VIEW_STATE, m_raw ? &raw : nullptr, 0};
++        static const bool        SCREEN = env("MOD_SCREEN") == "1";
++        XrViewFixedScreenORIELX screen = {};
++        screen.type                    = XR_TYPE_VIEW_FIXED_SCREEN_ORIELX;
++        XrViewState            flags  = {XR_TYPE_VIEW_STATE, m_raw ? static_cast<void*>(&raw) : SCREEN ? &screen : nullptr, 0};
+         const XrDisplayRigDXR  RIG    = {XR_TYPE_DISPLAY_RIG_DXR, nullptr, {{0, 0, 0, 1}, {0, 0, 0}}, m_rigHeight, 1.F, 1.F, 1.F};
+         const XrViewLocateInfo LOCATE = {XR_TYPE_VIEW_LOCATE_INFO, m_rigHeight > 0 ? &RIG : nullptr, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, state.predictedDisplayTime,
+                                          m_space};
+         uint32_t               count  = 0;
+         const XrResult         RES    = xrLocateViews(m_session, &LOCATE, &flags, 2, &count, found.data());
+         logViews(RES, flags, state, found, raw);
++        if (SCREEN)
++            say("screen,%u,%u,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%d,%d,%d,%d,%d,%d", screen.isFixedScreen, screen.isViewerTracked, screen.pose.position.x, screen.pose.position.y,
++                screen.pose.position.z, screen.size.width, screen.size.height, screen.physicalSize.width, screen.physicalSize.height, screen.pictureRect.offset.x, screen.pictureRect.offset.y,
++                screen.pictureRect.extent.width, screen.pictureRect.extent.height, screen.screenPixels.width, screen.screenPixels.height);
+ 
+         std::array<XrCompositionLayerProjectionView, 2> projected = {};
+         const bool                                      DRAW      = state.shouldRender && XR_SUCCEEDED(RES) && (flags.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
+         for (int eye = 0; DRAW && eye < 2; ++eye) {
+             projected[eye]          = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, nullptr, found[eye].pose, found[eye].fov, {}};
+-            projected[eye].subImage = {m_swapchains[eye], {{0, 0}, {m_width, m_height}}, 0};
+-            withImage(m_swapchains[eye], [&](uint32_t image) { m_graphics->draw(m_targets[eye], image, project(found[eye])); });
++            projected[eye].subImage = {m_swapchains[m_sbs ? 0 : eye], {{m_sbs ? eye * m_width : 0, 0}, {m_width, m_height}}, 0};
++            if (!m_sbs)
++                withImage(m_swapchains[eye], [&](uint32_t image) { m_graphics->draw(m_targets[eye], image, project(found[eye])); });
++        }
++        if (DRAW && m_sbs) {
++            Rects both = project(found[0]);
++            for (auto [rect, color] : project(found[1])) {
++                rect.left += m_width;
++                rect.right += m_width;
++                both.emplace_back(rect, color);
++            }
++            withImage(m_swapchains[0], [&](uint32_t image) { m_graphics->draw(m_targets[0], image, both); });
+         }
+ 
+         const XrCompositionLayerProjection  LAYER    = {XR_TYPE_COMPOSITION_LAYER_PROJECTION, nullptr, 0, m_space, 2, projected.data()};
+-        const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&LAYER)};
+-        const XrFrameEndInfo                END      = {XR_TYPE_FRAME_END_INFO, nullptr, state.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, DRAW ? 1U : 0U, layers};
++        const XrCompositionLayerBaseHeader* layers[4] = {};
++        uint32_t                            layerCount = 0;
++        std::array<XrCompositionLayerQuad, 2> quads   = {};
++        // Proton's bridge gives every layer it copies the size of the first one's type, and quads behind a projection
++        // layer overwrite each other: with MOD_QUADS=1 one more quad goes first, under the opaque projection layer.
++        XrCompositionLayerQuad under = {XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, m_space, XR_EYE_VISIBILITY_BOTH, {m_quadSwapchains[0], {{0, 0}, {256, 128}}, 0},
++                                        {{0, 0, 0, 1}, {0, 0, -2.F}}, {0.1F, 0.1F}};
++        if (env("MOD_QUADS") == "1")
++            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&under);
++        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&LAYER);
++        for (int eye = 0; DRAW && m_quads && eye < 2; ++eye) {
++            static const float LEFT[4] = {1.F, 0.5F, 0.F, 1.F}, RIGHT[4] = {0.F, 0.5F, 1.F, 1.F};
++            const Rects        FILL = {{{0, 0, 256, 128}, eye ? RIGHT : LEFT}};
++            withImage(m_quadSwapchains[eye], [&](uint32_t image) { m_graphics->draw(m_quadTargets[eye], image, FILL); });
++            // half a metre behind the glass, at the upper right
++            quads[eye] = {XR_TYPE_COMPOSITION_LAYER_QUAD, nullptr, 0, m_space, eye ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT,
++                          {m_quadSwapchains[eye], {{0, 0}, {256, 128}}, 0}, {{0, 0, 0, 1}, {0.6F, 0.45F, -2.5F}}, {0.4F, 0.2F}};
++            layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[eye]);
++        }
++        const XrFrameEndInfo                END      = {XR_TYPE_FRAME_END_INFO, nullptr, state.predictedDisplayTime, XR_ENVIRONMENT_BLEND_MODE_OPAQUE, DRAW ? layerCount : 0U, layers};
+         const double                        ENDING   = milliseconds();
+         const XrResult                      DONE     = xrEndFrame(m_session, &END);
+         g_ended += milliseconds() - ENDING;
++        static const bool LOG_FRAMES = env("MOD_FRAMES") == "1";
++        if (LOG_FRAMES)
++            say("frame,%lld,%lld,woke,%.3f,ending,%.3f,ended,%.3f", static_cast<long long>(state.predictedDisplayTime), static_cast<long long>(state.predictedDisplayPeriod), WOKE, ENDING,
++                milliseconds());
+         const auto NOW = std::pair{DONE, END.layerCount};
+         if (NOW != m_lastEnd || m_frames == 0)
+             say("endframe,%d,layers,%u", DONE, END.layerCount);
+@@ -594,9 +698,9 @@
+         m_recommended = NOW;
+     }
+ 
+-    XrSwapchain makeSwapchain(int64_t format, XrSwapchainUsageFlags usage) const {
++    XrSwapchain makeSwapchain(int64_t format, XrSwapchainUsageFlags usage, int32_t width, int32_t height) const {
+         XrSwapchain                 made = XR_NULL_HANDLE;
+-        const XrSwapchainCreateInfo INFO = {XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0, usage, format, 1, static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height), 1, 1, 1};
++        const XrSwapchainCreateInfo INFO = {XR_TYPE_SWAPCHAIN_CREATE_INFO, nullptr, 0, usage, format, 1, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1, 1, 1};
+         const XrResult              RES  = xrCreateSwapchain(m_session, &INFO, &made);
+         need(XR_SUCCEEDED(RES), "xrCreateSwapchain", RES);
+         return made;
+@@ -613,8 +717,15 @@
+         say("formats,%s", list.c_str());
+         m_width  = static_cast<int32_t>(m_recommended.first);
+         m_height = static_cast<int32_t>(m_recommended.second);
+-        for (int eye = 0; eye < 2; ++eye) {
+-            m_swapchains[eye] = makeSwapchain(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT);
++        std::sscanf(env("MOD_EYE").c_str(), "%dx%d", &m_width, &m_height);
++        m_sbs   = env("MOD_LAYOUT") == "sbs";
++        m_quads = !env("MOD_QUADS").empty();
++        for (int eye = 0; m_quads && eye < 2; ++eye) {
++            m_quadSwapchains[eye] = makeSwapchain(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT, 256, 128);
++            m_quadTargets[eye]    = m_graphics->addSwapchain(m_quadSwapchains[eye], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
++        }
++        for (int eye = 0; eye < (m_sbs ? 1 : 2); ++eye) {
++            m_swapchains[eye] = makeSwapchain(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT, m_sbs ? 2 * m_width : m_width, m_height);
+             m_targets[eye]    = m_graphics->addSwapchain(m_swapchains[eye], DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+         }
+     }
+@@ -705,6 +816,9 @@
+     std::array<long, 3>                     m_lastFlags   = {-1, -1, -1};
+     std::array<XrSwapchain, 2>              m_swapchains  = {};
+     std::array<int, 2>                      m_targets     = {};
++    std::array<XrSwapchain, 2>              m_quadSwapchains = {};
++    std::array<int, 2>                      m_quadTargets    = {};
++    bool                                    m_sbs = false, m_quads = false;
+     XrInstance                              m_instance    = XR_NULL_HANDLE;
+     XrSystemId                              m_system      = 0;
+     XrSession                               m_session     = XR_NULL_HANDLE;
+@@ -809,6 +923,13 @@
+             mod->poll();
+             if (mod->running())
+                 mod->frame();
++            static int sessions = std::atoi(env("MOD_SESSIONS", "1").c_str());
++            if (sessions > 1 && mod->frames() >= 5) {
++                --sessions;
++                mod->stop();
++                mod = std::make_unique<CMod>(API);
++                mod->start(graphics.get());
++            }
+         }
+         if (!XR)
+             Sleep(8);

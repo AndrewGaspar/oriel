@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+# Copyright 2026, Oriel contributors.
+# SPDX-License-Identifier: BSL-1.0
+"""End to end checks of the 3D screen, see doc/screen3d.md. Runs in container.sh only.
+
+Expected values are worked out here and in test_nested.py from the layout and the physics, not read back from the
+runtime.
+"""
+
+import itertools
+import math
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+from collections import Counter
+
+import numpy as np
+from PIL import Image
+
+import rig
+from rig import FULL, Rig, check, game_view, nested, percentiles, session_frames, settle
+from test_proton import MARKERS, check_picture, eye_pair, game_pixels, look, view_error
+
+BACKGROUND = (64, 64, 137)  # (0.05, 0.05, 0.25) in sRGB
+
+
+def picture(n, s, name, at, ipd=0.063):
+    eyes = eye_pair(at, ipd)
+    error = view_error(s.view(), FULL, eyes)
+    check(f"{name}: views", error < 1e-5, f"largest error {error:.1e}")
+    panes = look(n, n.logs / f"{name.replace(' ', '-')}.png", FULL)
+    check_picture(name, panes, FULL, eyes)
+    share = game_pixels(panes)
+    check(f"{name}: nothing of the game's own picture", share == 0, f"{share:.4f}")
+
+
+def test_views():
+    for api in ("d3d11", "d3d12"):
+        print(f"views: {api}")
+        with Rig() as n:
+            n.service()
+            eyes = n.eyes("--at", "0,0.12,0.65")
+            s = n.game(MOD_API=api)
+            settle(n)
+            for c in n.query("clients"):
+                print("      window", c["class"], c["title"], c["at"], c["size"], "xwayland", c["xwayland"], "pinned", c["pinned"])
+            print("      panel: weaving", n.panel().get("srWeaving"), "| recommended", s.all("recommended")[-1][2:4], "| flags", s.all("locate_result")[-1][3])
+            check(f"{api}: the output's window is one half per eye, by its tag", bool(n.panel().get("srWeaving")))
+            picture(n, s, f"{api} still", (0, 0.12, 0.65))
+            n.end(eyes)
+            n.eyes("--at", "-0.15,-0.05,0.8", "--ipd", "0.07")
+            time.sleep(1.5)
+            picture(n, s, f"{api} viewer moved", (-0.15, -0.05, 0.8), 0.07)
+            print("     ", s.seconds()[-1])
+            s.close()
+
+
+def views_and_times(s):
+    """What each frame was told: display time, view."""
+    out, last = [], None
+    for line in s.lines():
+        f = line.split(",")
+        if f[0] == "views" and len(f) == 24:
+            v = [float(x) for x in f[2:]]
+            last = {"fov": (v[0:4], v[11:15]), "pose": (v[4:7], v[15:18]), "orientation": (v[7:11], v[18:22])}
+        elif f[0] == "frame" and len(f) == 9 and last:
+            out.append((int(f[1]), last))
+    return out
+
+
+def find_markers(panes):
+    """Where the markers are in each eye's half, in pixels of the whole screen."""
+    found = []
+    for pane in panes:
+        for color, _ in MARKERS.values():
+            lines, cols = np.nonzero(abs(pane - color).sum(axis=2) < 30)
+            found.append(((cols.min() + cols.max() + 1) + 4, (lines.min() + lines.max() + 1) / 2 + 3) if len(cols) else (1e9, 1e9))
+    return found
+
+
+def marker_error(found, view):
+    """How far the markers of both eyes are from where this one view puts them, in pixels."""
+    want = []
+    for fov, pos in zip(view["fov"], view["pose"]):
+        left, right, up, down = (math.tan(a) for a in fov)
+        for _, point in MARKERS.values():
+            d = [p - q for p, q in zip(point, pos)]
+            want.append(((d[0] / -d[2] - left) / (right - left) * FULL[2], (up - d[1] / -d[2]) / (up - down) * FULL[3]))
+    return max(abs(a - b) for g, w in zip(found, want) for a, b in zip(g, w))
+
+
+def test_moving():
+    at, amplitude, period = (0, 0.12, 0.65), 0.1, 4
+    for api, layout in (("d3d11", "sbs"), ("d3d12", "two")):
+        name = f"{api}, {layout}"
+        print(f"moving: {name}")
+        with Rig() as n:
+            n.service()
+            n.eyes("--source", "sway", "--amplitude", f"{amplitude},0,0", "--period", str(period), "--at", ",".join(map(str, at)))
+            s = n.game(MOD_API=api, MOD_LAYOUT=layout, MOD_FRAMES=1)
+            settle(n, 2)
+            pictures = [find_markers(look(n, n.logs / f"moving-{api}-{i}.png", FULL)) for i in range(8)]
+            time.sleep(0.5)
+            told = views_and_times(s)[60:]
+            # The app's clock starts when the service does: one unknown offset for the whole run.
+            t0 = told[0][0]
+
+            def error(offset, frame):
+                x = at[0] + amplitude * math.sin(2 * math.pi * ((frame[0] - t0) / 1e9 + offset) / period)
+                return view_error(frame[1], FULL, eye_pair((x, *at[1:])))
+
+            angle = np.array([2 * math.pi * (t - t0) / 1e9 / period for t, _ in told])
+            x = np.array([(v["pose"][0][0] + v["pose"][1][0]) / 2 for _, v in told])
+            (b_sin, b_cos, _), *_ = np.linalg.lstsq(np.stack([np.sin(angle), np.cos(angle), np.ones_like(angle)], 1), x, rcond=None)
+            best = math.atan2(b_cos, b_sin) / (2 * math.pi) * period
+            worst = max(error(best, f) for f in told)
+            check(f"{name}, moving viewer: views at the time they are for", worst < 1e-5, f"largest error {worst:.1e}, {len(told)} frames")
+            if worst >= 1e-5:
+                off = [i for i, f in enumerate(told) if error(best, f) >= 1e-5]
+                print(f"      {len(off)} frames are off:", *[f"#{i} at {(told[i][0] - t0) / 1e9:.3f} s by {error(best, told[i]):.1e}" for i in off[:12]])
+            errors = [min(marker_error(p, v) for _, v in told) for p in pictures]
+            check(f"{name}, moving viewer: both eyes' pixels belong to one frame's views", max(errors) <= 4, f"at most {max(errors):.1f} px off in {len(pictures)} pictures")
+            s.close()
+
+
+def test_screen():
+    print("screen: what XR_ORIELX_fixed_screen says, and the viewer's leaving")
+    with Rig() as n:
+        n.service()
+        eyes = n.eyes("--at", "0.1,0.12,0.65")
+        s = n.game(MOD_SCREEN=1)
+        settle(n)
+        line = s.all("screen")[-1]
+        height = 2 * 2.0 * rig.HALF_TAN
+        want = [1, 1, 0, 0, -2, height * nested.PANEL_M[0] / nested.PANEL_M[1], height, *nested.PANEL_M, *FULL, *nested.PANEL_PX]
+        off = max(abs(float(a) - b) for a, b in zip(line[1:], want))
+        check("the screen's place and size through Proton", off < 1e-5, ",".join(line))
+        flags = lambda: int(s.all("locate_result")[-1][3])
+        check("flags: both valid, only the position tracked", flags() == 1 | 2 | 8, str(flags()))
+        view = s.view()
+        n.end(eyes)
+        time.sleep(1)
+        check("viewer gone: valid, nothing tracked", flags() == 1 | 2 and s.all("screen")[-1][2] == "0", str(flags()))
+        same = view_error(s.view(), FULL, eye_pair((0.1, 0.12, 0.65)))
+        check("viewer gone: the views stay", same < 1e-5 and s.view()["pose"] == view["pose"], f"{same:.1e}")
+        n.eyes("--at", "-0.1,0.1,0.7")
+        time.sleep(1)
+        back = view_error(s.view(), FULL, eye_pair((-0.1, 0.1, 0.7)))
+        check("viewer back: tracked, used at once", flags() == 1 | 2 | 8 and back < 1e-5, f"{back:.1e}")
+        s.close()
+
+
+def test_quads():
+    print("quads: one for each eye over the picture")
+    with Rig() as n:
+        n.service()
+        at = (0.1, 0.12, 0.65)
+        n.eyes("--at", ",".join(map(str, at)))
+        s = n.game(wait="endframe,0,layers,4", MOD_LAYOUT="sbs", MOD_QUADS=1)
+        settle(n)
+        panes = look(n, n.logs / "quads.png", FULL)
+        colors = ((255, 188, 0), (0, 188, 255))
+        for i, (pane, eye) in enumerate(zip(panes, eye_pair(at))):
+            mine, other = (abs(pane - c).sum(axis=2) < 40 for c in (colors[i], colors[1 - i]))
+            lines, cols = np.nonzero(mine)
+            name = ("left", "right")[i]
+            if not len(cols):
+                check(f"{name} eye: its quad", False, "missing")
+                continue
+            check(f"{name} eye: not the other's quad", not other.any(), f"{other.sum()} px")
+            (left, right, up, down), pos = game_view(FULL, eye)
+            corners = [((x - pos[0]) / (pos[2] + 2.5), (y - pos[1]) / (pos[2] + 2.5)) for x, y in ((0.4, 0.55), (0.8, 0.35))]
+            want = [((x - left) / (right - left) * FULL[2], (up - y) / (up - down) * FULL[3]) for x, y in corners]
+            got = [(cols.min() * 2 + 4, lines.min() + 3), ((cols.max() + 1) * 2 + 4, lines.max() + 1 + 3)]
+            off = max(abs(a - b) for g, w in zip(got, want) for a, b in zip(g, w))
+            check(f"{name} eye: its quad is where it should be", off <= 4, f"at most {off:.1f} px off")
+        s.close()
+
+
+def test_scale():
+    for scale in (1, 1.5, 2):
+        print(f"scale: {scale}")
+        with Rig(scale=scale) as n:
+            n.service()
+            n.eyes("--at", "0,0.12,0.65")
+            s = n.game()
+            settle(n)
+            picture(n, s, f"scale {scale}", (0, 0.12, 0.65))
+            image = np.asarray(Image.open(n.logs / f"scale-{scale}.png").convert("RGB")).astype(int)
+            half = FULL[2] // 2
+            corners = [image[y, e * half + x] for e in (0, 1) for x in (0, half - 1) for y in (0, FULL[3] - 1)]
+            check(f"scale {scale}: the picture reaches every corner", all(abs(c - BACKGROUND).sum() < 12 for c in corners), str([tuple(int(v) for v in c) for c in corners]))
+            s.close()
+
+
+def click_and_key(n, s, name):
+    before = len(s.all("window", "click")), len(s.all("window", "key", "87"))
+    n.lua("hl.dispatch(hl.dsp.cursor.move({ x = 2500, y = 500 }))")
+    mouse, keyboard = n.pointer(), n.keyboard()
+    for _ in range(20):
+        mouse.motion(2, 1)
+        time.sleep(0.01)
+    mouse.button(1)
+    mouse.button(0)
+    time.sleep(0.5)
+    keyboard.key(17)  # W
+    time.sleep(1.5)
+    clicks = s.all("window", "click")
+    c = s.client()
+    want = (round((2540 - c["at"][0]) * n.scale), round((520 - c["at"][1]) * n.scale))
+    check(f"{name}: a click reaches the game, at the right place", len(clicks) == before[0] + 1 and all(abs(int(a) - b) <= 3 for a, b in zip(clicks[-1][2:], want)), f"{clicks[-1:]} want {want}")
+    check(f"{name}: a key reaches the game", len(s.all("window", "key", "87")) == before[1] + 1)
+    check(f"{name}: the game stays the active window", n.query("activewindow").get("title") == "Mod sample" and s.all("window", "active")[-1][2] != "0")
+
+
+def test_input():
+    print("input: the game has one window, and gets the mouse and the keyboard")
+    with Rig() as n:
+        n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        n.lua(f"hl.dispatch(hl.dsp.focus({{ monitor = '{nested.PANEL_NAME}' }}))")
+        s = rig.Game(n, wait="second,", MOD_START=300)  # plays without OpenXR first
+
+        def windows():
+            tree = subprocess.run(["xwininfo", "-tree", "-name", "Mod sample"], env={**n.env, "DISPLAY": n.display()}, capture_output=True, text=True).stdout
+            return next((line.strip() for line in tree.splitlines() if "child" in line), "?")
+
+        before = windows()
+        check("(OpenXR has not started yet)", not s.all("session"))
+        n.wait("OpenXR", lambda: s.has("endframe,0,layers,1"), 60)
+        n.wait("the runtime's window", n.output)
+        settle(n)
+        check("the runtime puts no window into the game's", windows() == before, f"{before} {windows()}")
+        mine = [c for c in n.query("clients") if c["class"] != "oriel-screen3d"]
+        check("the game has one window", len(mine) == 1, str([c["title"] for c in mine]))
+        out, service = n.output(), next(p for name, p, _ in n.procs if name.startswith("service"))
+        check("the output's window is the service's, not the game's", out["pid"] == service.pid and not out["xwayland"])
+        click_and_key(n, s, "tiled")
+        n.lua("hl.dispatch(hl.dsp.window.fullscreen({ window = 'title:^Mod sample' }))")
+        n.lua("hl.dispatch(hl.dsp.focus({ window = 'title:^Mod sample' }))")
+        settle(n, 1.5)
+        c = s.client()
+        check("fullscreen: the game is", c["fullscreen"] != 0 and c["size"] == [2560, 1440], f"{c['fullscreen']} {c['size']}")
+        picture(n, s, "fullscreen", (0, 0.12, 0.65))
+        click_and_key(n, s, "fullscreen")
+        s.close()
+
+
+def test_sessions():
+    count = int(os.environ.get("S3D_SESSIONS", "200"))
+    print(f"sessions: {count} in one game, one service")
+    with Rig() as n:
+        service = n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        files = lambda: sorted(re.sub(r"\d+", "N", os.readlink(f)) for f in pathlib.Path(f"/proc/{service.pid}/fd").iterdir())
+        memory = lambda: int(next(line for line in pathlib.Path(f"/proc/{service.pid}/status").read_text().splitlines() if line.startswith("VmRSS")).split()[1]) // 1024
+        s = n.game(MOD_SESSIONS=count)
+        n.wait("ten sessions", lambda: len(s.all("session")) >= 10, 60)
+        first = files(), memory()
+        began = time.monotonic()
+        n.wait("all sessions", lambda: len(s.all("session")) >= count or s.proc.poll() is not None or service.poll() is not None, 400)
+        made, stopped = s.all("session"), s.all("stopped")
+        check(f"{count} sessions started", len(made) == count and all(line[1] == "0" for line in made), f"{len(made)} in {time.monotonic() - began:.0f} s")
+        check(f"{count - 1} sessions stopped", len(stopped) == count - 1 and all(line[1:3] == ["0", "0"] for line in stopped), str(len(stopped)))
+        settle(n, 2)
+        last = files(), memory()
+        check("the service doesn't leak files", len(last[0]) <= len(first[0]) + 3, f"{len(first[0])} to {len(last[0])}")
+        print("      open now:", dict(Counter(last[0])))
+        print(f"      its memory: {first[1]} to {last[1]} MB")
+        check("the service still runs", service.poll() is None)
+        picture(n, s, "after all sessions", (0, 0.12, 0.65))
+        s.close()
+
+
+def test_launches():
+    count = int(os.environ.get("S3D_LAUNCHES", "20"))
+    print(f"launches: {count} games, one service")
+    with Rig() as n:
+        service = n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        crashed = 0
+        for i in range(count):
+            s = n.game(name=f"mod{i % 3}")
+            time.sleep(0.5)
+            s.close()
+            crashed += s.proc.returncode != 0
+        print(f"      {crashed} of {count} games did not exit cleanly after saying they ended")
+        check(f"the service survives {count} games", service.poll() is None)
+
+
+def test_kill():
+    print("kill: each side survives the other")
+    with Rig() as n:
+        n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        s = n.game()
+        settle(n)
+        service = next(p for name, p, _ in n.procs if name.startswith("service"))
+        assert os.path.realpath(f"/proc/{service.pid}/exe") == str(rig.SERVICE)
+        service.kill()
+        service.wait(5)
+        time.sleep(1)
+        before = len(s.all("second"))
+        time.sleep(4)
+        after = s.all("second")
+        check("service killed: the game goes on", s.proc.poll() is None and len(after) >= before + 2, ",".join(after[-1])[:120])
+        check("service killed: its window is gone", n.output() is None)
+        print("      the game was told:", *[",".join(line) for line in (s.all("state")[-1:] + s.all("endframe")[-1:])])
+        s.close()
+
+        n.service()
+        s = n.game()
+        settle(n)
+        picture(n, s, "a new service and game", (0, 0.12, 0.65))
+        service = next(p for name, p, _ in n.procs if name == "service2")
+
+        pid = s.client()["pid"]
+        exe = os.path.realpath(f"/proc/{pid}/exe")
+        assert "wine" in exe, exe
+        os.kill(pid, 9)
+        n.wait("the game to be gone", lambda: s.proc.poll() is not None, 30)
+        time.sleep(1)
+        check("game killed: the service goes on", service.poll() is None)
+        s = n.game()
+        settle(n)
+        picture(n, s, "a new game", (0, 0.12, 0.65))
+        s.close()
+
+
+def test_apart():
+    print("apart: sockets, and HypXRland does not take it for a headset")
+    with Rig() as n:
+        n.lua("hl.config({ openxr = { enabled = true } })")
+        time.sleep(3)
+        n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        s = n.game()
+        settle(n, 5)
+        sockets = sorted(p.name for p in n.rt.rglob("*") if p.is_socket())
+        print("      sockets:", *sockets)
+        check("only its own socket", rig.SOCKET in sockets and not any(o in x for x in sockets for o in rig.OTHER_SOCKETS))
+        check("no active runtime was set", not list(n.home.rglob("active_runtime.json")))
+        log = next(n.rt.glob("hypr/*/hyprland*.log")).read_text(errors="replace")
+        lines = [line for line in log.splitlines() if "openxr" in line.lower() or "[xr" in line.lower()]
+        print("      HypXRland:", *lines[-6:], sep="\n        ")
+        reply = n.ctl("openxr")
+        print("      hyprctl openxr:", reply[:300].replace("\n", " | "))
+        # Wine looks what the runtime can do before the game does, as "wineopenxr test instance".
+        apps = set(re.findall(r"application_name: '(.*)'", (n.logs / "service1.log").read_text()))
+        check("only the game and Wine have connected to the service", apps == {"HypXRland mod sample", "wineopenxr test instance"}, ", ".join(sorted(apps)))
+        s.close()
+
+
+def rate(n, seconds, skip=2):
+    """Presented frames of the last seconds: intervals of all, and of those with a new picture."""
+    time.sleep(seconds + skip)
+    rows = [r for r in n.presented() if r[3] > 0]
+    rows = [r for r in rows if r[3] > rows[-1][3] - seconds * 1e9]
+    new = [b for a, b in zip(rows, rows[1:]) if b[1] != a[1]]
+    span = (rows[-1][3] - rows[0][3]) / 1e9
+    return rows, new, span
+
+
+def test_pace():
+    for hz, viewer in itertools.product((60, 120, 165), ("still", "moving")):
+        with Rig(hz=hz) as n:
+            print(f"pace: a screen with {hz} Hz, {viewer} viewer")
+            n.service()
+            # The desktop draws whenever the viewer moves, which is what gets in the way of an even rate.
+            n.eyes(*(("--source", "sway") if viewer == "moving" else ()), "--at", "0,0.12,0.65")
+            s = n.game()
+            settle(n)
+            rows, new, span = rate(n, 10)
+            fps = (len(rows) - 1) / span
+            want = {60: 60, 120: 60, 165: 55}[hz]
+            check(f"{hz} Hz: output frames per second", abs(fps - want) < 1.5 and fps < 60.6, f"{fps:.1f}, new pictures {len(new) / span:.1f}")
+            check(f"{hz} Hz: nearly each is a new picture", len(new) / span > want - 3)
+            print("      between new pictures, ms:", percentiles([(b[3] - a[3]) / 1e6 for a, b in zip(new, new[1:])]))
+            print("      handed over until shown, ms:", percentiles([(r[3] - r[2]) / 1e6 for r in rows]))
+            s.close()
+
+
+def test_late():
+    print("late: every tenth frame of the game takes 50 ms longer")
+    with Rig() as n:
+        n.service()
+        n.eyes("--source", "sway", "--at", "0,0.12,0.65")
+        s = n.game(MOD_LATE="10:50", MOD_FRAMES=1, MOD_LAYOUT="sbs")
+        settle(n)
+        rows, new, span = rate(n, 10)
+        pictures = [find_markers(look(n, n.logs / f"late-{i}.png", FULL)) for i in range(8)]
+        fps = (len(rows) - 1) / span
+        check("the output goes on at full rate", fps > 58, f"{fps:.1f} per second, {len(new) / span:.1f} new pictures")
+        print("      between output frames, ms:", percentiles([(b[3] - a[3]) / 1e6 for a, b in zip(rows, rows[1:])]))
+        time.sleep(0.5)
+        told = views_and_times(s)
+        errors = [min(marker_error(p, v) for _, v in told) for p in pictures]
+        check("both eyes always from the same frame", max(errors) <= 4, f"at most {max(errors):.1f} px off")
+        s.close()
+
+
+def test_hidden():
+    print("hidden: the output's window on a workspace nobody sees")
+    with Rig() as n:
+        n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        s = n.game()
+        settle(n)
+        n.lua("hl.dispatch(hl.dsp.window.pin({ window = 'class:^oriel-screen3d$' }))")
+        n.lua("hl.dispatch(hl.dsp.focus({ workspace = '9' }))")
+        time.sleep(4)
+        hidden = s.all("second")[-1]
+        loops = int(hidden[4])
+        check("the game goes on", loops > 40, ",".join(hidden))
+        n.lua("hl.dispatch(hl.dsp.focus({ workspace = 'previous' }))")
+        time.sleep(3)
+        picture(n, s, "shown again", (0, 0.12, 0.65))
+        s.close()
+
+
+TESTS = {name.removeprefix("test_"): f for name, f in list(globals().items()) if name.startswith("test_") and callable(f)}
+
+if __name__ == "__main__":
+    for t in sys.argv[1:] or TESTS:
+        try:
+            TESTS[t]()
+        except (AssertionError, IndexError, RuntimeError, StopIteration, TimeoutError) as e:
+            check(f"{t}: it ran to its end", False, f"{type(e).__name__}: {e}")
+    failed = rig.test_nested.FAILED
+    print(f"\n{len(failed)} failed" + "".join(f"\n  {f}" for f in failed) if failed else "\nall checks passed")
+    sys.exit(bool(failed))
