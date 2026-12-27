@@ -68,6 +68,7 @@ the keyboard go to the game below.
 | `SCREEN3D_FRAME_LOG` | none | Write a line of CSV per frame of the window: number, time stamp of the app's picture, when handed over, when shown (0: never), refresh period; nanoseconds. A new time stamp is a new picture. |
 | `XRT_COMPOSITOR_GPU` | first | GPU that draws the window, a DRM node or device UUID. Is not specific to this driver. |
 | `XRT_COMPOSITOR_CLIENT_GPU` | same | GPU that apps are told to use. |
+| `XRT_COMPOSITOR_CLIENT_GPU_RELAY` | on for a screen | Copy the images of apps on another GPU there, see "Two GPUs". |
 
 ## Views
 
@@ -114,7 +115,9 @@ window is on, and `s3d_view_setup::size_m` would come with the eyes.
 
 - The pacer (@ref u_pc_screen_create) shows a new picture every whole number of
   refreshes, as often as `SCREEN3D_MAX_FPS` allows: 60 per second at 60 and 120 Hz,
-  55 at 165 Hz. `xrWaitFrame` runs at that rate. The pacer learns from the reports
+  55 at 165 Hz. `xrWaitFrame` runs at that rate, also for an app whose frames take
+  longer than that from start to end, as long as they can overlap
+  (@ref u_pa_factory_create_full_rate). The pacer learns from the reports
   of the desktop when the screen takes a frame and when it shows it.
 - The window's frames never wait for an app. When a picture is not done in time, on
   the CPU or the GPU, the last complete one is shown again, always both eyes from
@@ -129,10 +132,41 @@ window is on, and `s3d_view_setup::size_m` would come with the eyes.
 
 ## Two GPUs
 
-With the game on another GPU than the window, the images are linear dma-bufs of the
-window's GPU and the app draws right into them. Such an image can have only one
-array layer. Two swapchains, or one with both eyes next to each other, are fine;
-multiview is not.
+With the game on another GPU than the window, the service relays its images. The app
+draws into ordinary images on its own GPU. When its GPU is done with a frame, the
+service copies them, on that same GPU, into linear dma-bufs that belong to the
+window's GPU, and only then may the frame be shown. See `comp_relay.h`.
+
+The copy runs on a queue that can only transfer. That matters more than its speed:
+beside a game that keeps its GPU busy for 9.7 ms per frame, a copy of both eyes
+(1920x2160 each) from an RTX 5070 Laptop to a Radeon 890M took, from submit to done:
+
+| Queue | game at 60 fps, median / max | game without a cap, median / max |
+| --- | --- | --- |
+| graphics | 8.1 / 29.6 ms | 27.8 / 39.0 ms |
+| compute | 9.0 / 31.4 ms | 26.9 / 37.0 ms |
+| transfer | 2.5 / 4.9 ms | 2.7 / 4.6 ms |
+
+A higher global priority is no way around that: both drivers refuse "high" and
+"realtime" to a process without privileges, and "medium" gained nothing worth having.
+
+Without the relay (`XRT_COMPOSITOR_CLIENT_GPU_RELAY=0`) the app draws right into the
+linear dma-bufs, over PCIe, which costs it several milliseconds of its GPU per frame.
+Such an image can also have only one array layer. Use one swapchain with both eyes
+next to each other, or two swapchains; array layers have not been tested with the
+relay either.
+
+**Known problem:** on NVIDIA, a game that ended its session and started another lost
+its device (Xid 31, a fault of the graphics engine in the game's process). It had
+destroyed its swapchains while its last frame was still being drawn. The client now
+waits for its GPU before it frees the images. That has been tested on AMD only, so
+do not take the problem for solved. An app should itself wait for its GPU
+before `xrDestroySwapchain`, which OpenXR asks of it anyway.
+
+The service needs the Vulkan drivers of both GPUs to name the game's. NVIDIA's does
+not load if `__EGL_VENDOR_LIBRARY_FILENAMES` lists only Mesa's: leave that variable
+unset for the service. If it goes wrong, the service's log says that a client GPU
+"matches 0" of the visible ones.
 
 ## Quad layers and Proton
 
@@ -159,6 +193,12 @@ tests/screen3d/container.sh python3 test_screen3d.py          # all
 tests/screen3d/container.sh python3 test_screen3d.py views    # one, see the test_ functions
 S3D_GAME_GPU=nvidia tests/screen3d/container.sh python3 test_screen3d.py views load
 ```
+
+`load` draws a shader in the game that takes 9.7 ms of its GPU per frame and needs 55
+new pictures per second. The shader runs before the eyes are drawn, as a game's own
+picture would. `sessions` and `launches` also fail if the game loses its device.
+`copy_beside_game.py` runs `copy_priority.cpp` beside a game,
+to see whether a queue with a higher priority gets a copy past it.
 
 `pace`, `late` and `load` measure time and `moving` is sensitive to it: run them
 when the machine has nothing else to do.
