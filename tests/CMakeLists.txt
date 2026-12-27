@@ -59,6 +59,12 @@ if(XRT_BUILD_DRIVER_HANDTRACKING)
 	list(APPEND tests tests_levenbergmarquardt)
 endif()
 list(APPEND tests tests_t_plane)
+if(TARGET comp_multi AND XRT_HAVE_LINUX)
+	list(APPEND tests tests_comp_multi_repeat)
+endif()
+if(XRT_BUILD_DRIVER_SCREEN3D)
+	list(APPEND tests tests_screen3d)
+endif()
 if(XRT_BUILD_DRIVER_XREAL_AIR)
 	list(APPEND tests tests_xreal_air_camera_decode tests_xreal_air_camera_pairing
 	     tests_xreal_air_gyro_bias_store tests_xreal_air_slam tests_xreal_air_flight
@@ -94,6 +100,15 @@ target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
 target_link_libraries(tests_vec3_angle PRIVATE aux_math)
 target_link_libraries(tests_clock_tracking PRIVATE aux_math)
+
+if(TARGET comp_multi AND XRT_HAVE_LINUX)
+	target_link_libraries(tests_comp_multi_repeat PRIVATE comp_multi aux_os xrt-interfaces)
+endif()
+
+if(XRT_BUILD_DRIVER_SCREEN3D)
+	target_link_libraries(tests_screen3d PRIVATE drv_screen3d aux_os xrt-interfaces)
+	target_include_directories(tests_screen3d PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers)
+endif()
 
 if(XRT_BUILD_DRIVER_XREAL_AIR)
 	target_link_libraries(tests_xreal_air_gyro_bias_store PRIVATE drv_xreal_air aux_math aux_os)
