@@ -654,6 +654,21 @@ static const char *optional_device_extensions[] = {
 #endif
 };
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+/*
+ * For sharing swapchain images with clients on another GPU, only asked for when
+ * the user has set one. The last three are what drm_format_modifier builds on.
+ */
+static const char *client_gpu_device_extensions[] = {
+    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,   //
+    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, //
+    VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,      //
+    VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,             //
+    VK_KHR_MAINTENANCE_1_EXTENSION_NAME,             //
+    VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,  //
+};
+#endif
+
 static bool
 select_instances_extensions(struct comp_compositor *c,
                             struct u_extension_list_builder *required_builder,
@@ -740,6 +755,15 @@ compositor_init_vulkan(struct comp_compositor *c)
 	    optional_device_ext_builder,                         //
 	    c->target_factory->optional_device_extensions,       //
 	    c->target_factory->optional_device_extension_count); //
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+	if (c->settings.client_gpu_index >= 0 || c->settings.client_gpu_name != NULL) {
+		for (size_t i = 0; i < ARRAY_SIZE(client_gpu_device_extensions); i++) {
+			u_extension_list_builder_append_unique(optional_device_ext_builder,
+			                                       client_gpu_device_extensions[i]);
+		}
+	}
+#endif
 
 	// Consumes the builder and returns a new list.
 	struct u_extension_list *required_device_ext_list =
@@ -1197,6 +1221,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 
 	struct comp_vulkan_formats formats = {0};
 	comp_vulkan_formats_check(get_vk(c), &formats);
+	comp_vulkan_formats_limit_to_client_gpu(get_vk(c), c->settings.client_gpu_index, &formats);
 	comp_vulkan_formats_copy_to_info(&formats, info);
 	comp_vulkan_formats_log(c->settings.log_level, &formats);
 

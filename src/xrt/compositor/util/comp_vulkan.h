@@ -142,6 +142,23 @@ void
 comp_vulkan_formats_check(struct vk_bundle *vk, struct comp_vulkan_formats *formats);
 
 /*!
+ * Removes the formats that can't be shared with clients on another GPU: images
+ * for those are linear dma-bufs, which this device has to be able to export and
+ * the client's device to import. Does nothing if both are the same GPU. There is
+ * one list for all clients, so those on the compositor's GPU lose them as well.
+ *
+ * @param vk               Bundle of the compositor.
+ * @param client_gpu_index From @ref comp_vulkan_results::client_gpu_index.
+ * @param formats          Filled in by @ref comp_vulkan_formats_check.
+ *
+ * @ingroup comp_util
+ */
+void
+comp_vulkan_formats_limit_to_client_gpu(struct vk_bundle *vk,
+                                        int client_gpu_index,
+                                        struct comp_vulkan_formats *formats);
+
+/*!
  * Fills in a @ref xrt_compositor_info struct with the formats listed from a
  * @ref comp_vulkan_formats. This and @ref comp_vulkan_formats_check are split
  * to allow the compositor to allow/deny certain formats.

@@ -662,6 +662,119 @@ comp_vulkan_formats_check(struct vk_bundle *vk, struct comp_vulkan_formats *form
 #endif
 }
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+static bool
+can_share_linear_dma_buf(struct vk_bundle *vk,
+                         VkPhysicalDevice physical_device,
+                         VkFormat format,
+                         VkImageUsageFlags usage,
+                         VkExternalMemoryFeatureFlagBits feature)
+{
+	VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+	    .drmFormatModifier = VK_DMA_BUF_MOD_LINEAR,
+	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+	VkPhysicalDeviceExternalImageFormatInfo external_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+	    .pNext = &modifier_info,
+	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+	};
+	VkPhysicalDeviceImageFormatInfo2 format_info = {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+	    .pNext = &external_info,
+	    .format = format,
+	    .type = VK_IMAGE_TYPE_2D,
+	    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+	    .usage = usage,
+	};
+	VkExternalImageFormatProperties external_props = {
+	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+	};
+	VkImageFormatProperties2 props = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+	    .pNext = &external_props,
+	};
+
+	VkResult ret = vk->vkGetPhysicalDeviceImageFormatProperties2(physical_device, &format_info, &props);
+
+	return ret == VK_SUCCESS && (external_props.externalMemoryProperties.externalMemoryFeatures & feature) != 0;
+}
+
+static bool
+can_share_with_client(struct vk_bundle *vk,
+                      VkPhysicalDevice client_device,
+                      VkFormat format,
+                      enum xrt_swapchain_usage_bits bits)
+{
+	const VkImageUsageFlags usage = vk_csci_get_image_usage_flags(vk, format, bits);
+
+	const bool ret =
+	    usage != 0 &&
+	    can_share_linear_dma_buf(vk, vk->physical_device, format, usage,
+	                             VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
+	    can_share_linear_dma_buf(vk, client_device, format, usage, VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+	if (!ret) {
+		VK_INFO(vk, "Not offering %s, the compositor's and the client's GPU can't share it.",
+		        vk_format_string(format));
+	}
+
+	return ret;
+}
+#endif
+
+void
+comp_vulkan_formats_limit_to_client_gpu(struct vk_bundle *vk, int client_gpu_index, struct comp_vulkan_formats *formats)
+{
+	if (client_gpu_index < 0 || client_gpu_index == vk->physical_device_index) {
+		return;
+	}
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) && defined(VK_EXT_image_drm_format_modifier)
+	VkPhysicalDevice client_device = VK_NULL_HANDLE;
+	VkPhysicalDevice *phys = NULL;
+	uint32_t gpu_count = 0;
+
+	VkResult ret = vk_enumerate_physical_devices( //
+	    vk,                                       // vk_bundle
+	    &gpu_count,                               // out_physical_device_count
+	    &phys);                                   // out_physical_devices
+	if (ret == VK_SUCCESS && (uint32_t)client_gpu_index < gpu_count) {
+		client_device = phys[client_gpu_index];
+	}
+	free(phys);
+
+	const char *const needed[] = {
+	    VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+	    VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+	};
+	bool can_share = client_device != VK_NULL_HANDLE &&     //
+	                 vk->has_EXT_external_memory_dma_buf && //
+	                 vk->has_EXT_image_drm_format_modifier; //
+	for (size_t i = 0; i < ARRAY_SIZE(needed) && can_share; i++) {
+		can_share = physical_device_has_extension(vk, client_device, needed[i]);
+	}
+
+	if (!can_share) {
+		// Clients on the compositor's own GPU still work, so leave the formats for them.
+		VK_ERROR(vk, "Can't share images with the GPU suggested to clients, clients on it will fail.");
+		return;
+	}
+
+#define LIMIT(FORMAT, BITS)                                                                                            \
+	formats->has_##FORMAT =                                                                                        \
+	    formats->has_##FORMAT && can_share_with_client(vk, client_device, VK_FORMAT_##FORMAT, BITS);
+#define LIMIT_COLOR(FORMAT) LIMIT(FORMAT, XRT_SWAPCHAIN_USAGE_COLOR)
+#define LIMIT_DS(FORMAT) LIMIT(FORMAT, XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL)
+
+	VK_CSCI_FORMATS(LIMIT_COLOR, LIMIT_DS, LIMIT_DS, LIMIT_DS)
+
+#undef LIMIT_DS
+#undef LIMIT_COLOR
+#undef LIMIT
+#endif
+}
+
 void
 comp_vulkan_formats_copy_to_info(const struct comp_vulkan_formats *formats, struct xrt_compositor_info *info)
 {
