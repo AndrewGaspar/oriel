@@ -253,34 +253,64 @@ def test_input():
         s.close()
 
 
+def open_files(proc):
+    """What a process has open, sorted, without the numbers in the names."""
+    names = []
+    for f in pathlib.Path(f"/proc/{proc.pid}/fd").iterdir():
+        try:
+            names.append(re.sub(r"\d+", "N", os.readlink(f)))
+        except FileNotFoundError:
+            pass
+    return Counter(names)
+
+
+def gpu_memory(proc):
+    """What a process has on the GPU, in MB."""
+    clients = {}
+    for f in pathlib.Path(f"/proc/{proc.pid}/fdinfo").iterdir():
+        text = f.read_text()
+        if who := re.search(r"drm-client-id:\s*(\d+)", text):
+            clients[who[1]] = sum(int(kb) for kb in re.findall(r"drm-total-(?:vram|gtt):\s*(\d+) KiB", text))
+    return sum(clients.values()) / 1024
+
+
+def at_rest(n, service):
+    """Files, memory and GPU memory of the service once nobody uses it, which is the only time that they can be compared."""
+    time.sleep(1.5)
+    return open_files(service), int(re.search(r"VmRSS:\s*(\d+)", pathlib.Path(f"/proc/{service.pid}/status").read_text())[1]) / 1024, gpu_memory(service)
+
+
+def check_leaks(name, first, last):
+    more, fewer = dict(last[0] - first[0]), dict(first[0] - last[0])
+    check(f"{name}: the service doesn't leak files", not more, f"{sum(first[0].values())} to {sum(last[0].values())}, more: {more}, fewer: {fewer}")
+    check(f"{name}: nor memory of the GPU", last[2] < first[2] + 1, f"{first[2]:.1f} to {last[2]:.1f} MB, and its own {first[1]:.0f} to {last[1]:.0f} MB")
+
+
 def test_sessions():
     count = int(os.environ.get("S3D_SESSIONS", "200"))
     print(f"sessions: {count} in one game, one service")
     with Rig() as n:
         service = n.service()
         n.eyes("--at", "0,0.12,0.65")
-        files = lambda: sorted(re.sub(r"\d+", "N", os.readlink(f)) for f in pathlib.Path(f"/proc/{service.pid}/fd").iterdir())
-        memory = lambda: int(next(line for line in pathlib.Path(f"/proc/{service.pid}/status").read_text().splitlines() if line.startswith("VmRSS")).split()[1]) // 1024
+        vk_client(n, "frames", 30)  # what it makes once is there
+        first = at_rest(n, service)
         # With work for the GPU, so that the swapchains are destroyed while it still draws.
         s = n.game(MOD_SESSIONS=count, MOD_LOAD=600, OXR_VULKAN_LOG="debug")
         n.wait("ten sessions", lambda: len(s.all("session")) >= 10, 60)
-        first = files(), memory()
         began = time.monotonic()
         n.wait("all sessions", lambda: len(s.all("session")) >= count or s.proc.poll() is not None or service.poll() is not None, 400)
         made, stopped = s.all("session"), s.all("stopped")
         check(f"{count} sessions started", len(made) == count and all(line[1] == "0" for line in made), f"{len(made)} in {time.monotonic() - began:.0f} s")
         check(f"{count - 1} sessions stopped", len(stopped) == count - 1 and all(line[1:3] == ["0", "0"] for line in stopped), str(len(stopped)))
         settle(n, 2)
-        last = files(), memory()
-        check("the service doesn't leak files", len(last[0]) <= len(first[0]) + 3, f"{len(first[0])} to {len(last[0])}")
-        print("      open now:", dict(Counter(last[0])))
-        print(f"      its memory: {first[1]} to {last[1]} MB")
+        print("      open during the last session:", dict(open_files(service)))
         check("the service still runs", service.poll() is None)
         picture(n, s, "after all sessions", (0, 0.12, 0.65))
         check("the game's device was not lost", not lost_device(n, s, "mod"))
         waits = [float(ms) for ms in re.findall(r"Waited ([0-9.]+) ms for the GPU before", (n.logs / "mod.log").read_text(errors="replace"))]
         print(f"      swapchains destroyed: {len(waits)}, with the GPU still at work: {sum(w > 0.1 for w in waits)}, longest wait {max(waits, default=0):.1f} ms")
         s.close()
+        check_leaks("sessions", first, at_rest(n, service))
 
 
 def lost_device(n, s, name):
@@ -309,42 +339,35 @@ def vk_client(n, *args, timeout=30, on_line=None, **env):
     return proc.wait(), said
 
 
-def open_files(proc):
-    """What a process has open, sorted, without the numbers in the names."""
-    names = []
-    for f in pathlib.Path(f"/proc/{proc.pid}/fd").iterdir():
-        try:
-            names.append(re.sub(r"\d+", "N", os.readlink(f)))
-        except FileNotFoundError:
-            pass
-    return Counter(names)
-
-
 def test_deaths():
     count = int(os.environ.get("S3D_DEATHS", "200"))
-    print(f"deaths: {count} apps that kill themselves or lose their device, at {len(STAGES)} points each, one service")
-    with Rig() as n:
-        service = n.service()
-        n.eyes("--at", "0,0.12,0.65")
-        kinds = list(itertools.product(("die", "lose"), STAGES))
-        odd, first = [], None
-        for i in range(count):
-            mode, stage = kinds[i % len(kinds)]
-            code, said = vk_client(n, mode, stage)
-            if ["stage", stage] not in said or code != (-9 if mode == "die" else 0):
-                odd.append((mode, stage, code, said[-2:]))
-            if i == len(kinds) - 1:  # everything happened once, so what it keeps on purpose is there
-                time.sleep(1)
-                first = open_files(service)
-        time.sleep(1)
-        last = open_files(service)
-        check("each app ended as it should", not odd, f"{len(odd)} did not: {odd[:3]}" if odd else f"{count} of {count}")
-        check("the service still runs", service.poll() is None)
-        check("the service doesn't leak files", last == first, f"{sum(first.values())} to {sum(last.values())}, more: {dict(last - first)}, fewer: {dict(first - last)}")
-        s = n.game()
-        settle(n)
-        picture(n, s, "after all of them", (0, 0.12, 0.65))
-        s.close()
+    kinds = [*itertools.product(("die", "lose"), STAGES), ("again", "lost"), ("again", "full")]
+    # The relay is a second device with images of its own in the service. For two GPUs, but it can be had with one.
+    for name, env in (("direct", {}), ("relay", {"XRT_COMPOSITOR_CLIENT_GPU_RELAY": "always"})):
+        print(f"deaths, {name}: {count} apps that kill themselves or lose their device, in {len(kinds)} ways, one service")
+        with Rig() as n:
+            service = n.service(**env)
+            n.eyes("--at", "0,0.12,0.65")
+            odd, first = [], None
+            for i in range(count):
+                mode, how = kinds[i % len(kinds)]
+                code, said = vk_client(n, mode, how)
+                if code != (-9 if mode == "die" else 0) or (mode != "again" and ["stage", how] not in said):
+                    odd.append((mode, how, code, said[-2:]))
+                if i == len(kinds) - 1:  # everything happened once, so what it keeps on purpose is there
+                    first = at_rest(n, service)
+            check(f"{name}: each app ended as it should", not odd, f"{len(odd)} did not: {odd[:3]}" if odd else f"{count} of {count}")
+            check(f"{name}: the service still runs", service.poll() is None)
+            check_leaks(name, first, at_rest(n, service))
+            for _ in range(20):  # nothing is drawn after these, which is when the service used to free images
+                vk_client(n, "die", "swapchain")
+            check_leaks(f"{name}, 20 before they begin", first, at_rest(n, service))
+            log = (n.logs / "service1.log").read_text(errors="replace")
+            check(f"{name}: with the relay if it should be", ("Copying the images of apps" in log) == (name == "relay"))
+            s = n.game()
+            settle(n)
+            picture(n, s, f"{name}, after all of them", (0, 0.12, 0.65))
+            s.close()
 
 
 def test_destroy():

@@ -12,6 +12,9 @@
  *     vk_client fail N           the Nth submit of the runtime in one frame fails. All frames are red but the last,
  *                                which is green and stays for two seconds: it has to be the one on the screen
  *
+ *     vk_client again lost       one good session, then 20 more in which the device is lost
+ *     vk_client again full       the same, but no memory for images can be had
+ *
  * The driver isn't really lost: this program exports its own vkGetInstanceProcAddr, which the runtime then uses because
  * it is loaded later. That also shows if the runtime frees anything that the GPU still uses.
  *
@@ -41,7 +44,7 @@ const std::vector<std::string> STAGES = {"instance", "session", "swapchain", "be
                                          "waited",   "drawn",   "released",  "ended", "later", "quit"};
 
 std::string mode, stage_wanted;
-bool lost = false, stuck = false, watching = false, mine = false;
+bool lost = false, stuck = false, full = false, watching = false, mine = false;
 int fail_in = 0, failed_submits = 0, freed_in_use = 0, freed = 0;
 
 VkDevice device = VK_NULL_HANDLE;
@@ -137,6 +140,13 @@ hook_destroy_image(VkDevice d, VkImage image, const VkAllocationCallbacks *a)
 	F(d, image, a);
 }
 
+VkResult
+hook_allocate(VkDevice d, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *out)
+{
+	static const auto F = real<PFN_vkAllocateMemory>("vkAllocateMemory");
+	return full ? VK_ERROR_OUT_OF_DEVICE_MEMORY : F(d, info, a, out);
+}
+
 void
 hook_free_memory(VkDevice d, VkDeviceMemory memory, const VkAllocationCallbacks *a)
 {
@@ -174,6 +184,7 @@ hooked(const char *name)
 	    {"vkDeviceWaitIdle", (PFN_vkVoidFunction)hook_wait_idle},
 	    {"vkQueueWaitIdle", (PFN_vkVoidFunction)hook_queue_wait_idle},
 	    {"vkDestroyImage", (PFN_vkVoidFunction)hook_destroy_image},
+	    {"vkAllocateMemory", (PFN_vkVoidFunction)hook_allocate},
 	    {"vkFreeMemory", (PFN_vkVoidFunction)hook_free_memory},
 	    {"vkFreeCommandBuffers", (PFN_vkVoidFunction)hook_free_commands},
 	    {"vkDestroyCommandPool", (PFN_vkVoidFunction)hook_destroy_pool},
@@ -223,7 +234,7 @@ expect(XrResult res, const char *what)
 {
 	if (XR_FAILED(res)) {
 		printf("error,%s,%d\n", what, res);
-		need(lost || stuck || mode == "fail", what, res);
+		need(lost || stuck || full || mode == "fail", what, res);
 	}
 }
 
@@ -325,11 +336,22 @@ struct App
 		mine = false;
 		vkGetDeviceQueue(device, 0, 0, &queue);
 
+		const VkCommandPoolCreateInfo PCI = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+		                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
+		vkCreateCommandPool(device, &PCI, nullptr, &pool);
+	}
+
+	bool
+	open_session()
+	{
 		const XrGraphicsBindingVulkan2KHR BINDING = {
 		    XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR, nullptr, vk, physical, device, 0, 0};
 		const XrSessionCreateInfo SCI = {XR_TYPE_SESSION_CREATE_INFO, &BINDING, 0, system};
-		res = xrCreateSession(instance, &SCI, &session);
-		need(res == XR_SUCCESS, "xrCreateSession", res);
+		const XrResult RES = xrCreateSession(instance, &SCI, &session);
+		expect(RES, "xrCreateSession");
+		if (XR_FAILED(RES)) {
+			return false;
+		}
 		stage("session");
 
 		const XrReferenceSpaceCreateInfo RSCI = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
@@ -337,13 +359,10 @@ struct App
 		                                         XR_REFERENCE_SPACE_TYPE_LOCAL,
 		                                         {{0, 0, 0, 1}, {0, 0, 0}}};
 		need(xrCreateReferenceSpace(session, &RSCI, &space) == XR_SUCCESS, "xrCreateReferenceSpace");
-
-		const VkCommandPoolCreateInfo PCI = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
-		                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0};
-		vkCreateCommandPool(device, &PCI, nullptr, &pool);
+		return true;
 	}
 
-	void
+	bool
 	add_swapchain(uint32_t width, uint32_t height)
 	{
 		Chain &c = chains.emplace_back();
@@ -354,7 +373,11 @@ struct App
 		info.width = width;
 		info.height = height;
 		const XrResult RES = xrCreateSwapchain(session, &info, &c.xr);
-		need(RES == XR_SUCCESS, "xrCreateSwapchain", RES);
+		expect(RES, "xrCreateSwapchain");
+		if (XR_FAILED(RES)) {
+			chains.pop_back();
+			return false;
+		}
 
 		uint32_t count = 0;
 		xrEnumerateSwapchainImages(c.xr, 0, &count, nullptr);
@@ -367,6 +390,7 @@ struct App
 		const VkFenceCreateInfo FCI = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr,
 		                               VK_FENCE_CREATE_SIGNALED_BIT};
 		vkCreateFence(device, &FCI, nullptr, &c.fence);
+		return true;
 	}
 
 	//! Clears the image often enough to take a while.
@@ -529,7 +553,7 @@ struct App
 		watching = false;
 		printf("quit,%.1f,%.1f,freed,%d,in use,%d\n", CHAINS - FROM, SESSION - CHAINS, freed, freed_in_use);
 		fflush(stdout);
-		xrDestroyInstance(instance);
+		chains.clear();
 	}
 };
 
@@ -548,6 +572,7 @@ main(int argc, char **argv)
 
 	App app;
 	app.init();
+	need(app.open_session(), "no session");
 	for (int i = 0; i < (CHAINS != nullptr ? atoi(CHAINS) : 2); i++) {
 		app.add_swapchain(mode == "busy" ? 2048 : 256, mode == "busy" ? 2048 : 256);
 	}
@@ -579,6 +604,22 @@ main(int argc, char **argv)
 		       c[c.size() / 2], c[c.size() * 95 / 100], c[c.size() * 99 / 100], c.back());
 	}
 	app.quit();
+
+	for (int i = 0; mode == "again" && i < 20; i++) {
+		lost = ARG == "lost";
+		full = ARG == "full";
+		if (!app.open_session()) {
+			continue;
+		}
+		if (app.add_swapchain(256, 256) && app.add_swapchain(256, 256)) {
+			app.begin();
+			for (int k = 0; k < 3; k++) {
+				app.frame(false);
+			}
+		}
+		app.quit();
+	}
+	xrDestroyInstance(app.instance);
 	printf("end\n");
 	return 0;
 }
