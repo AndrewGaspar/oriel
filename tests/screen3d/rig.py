@@ -6,7 +6,6 @@ Runs in container.sh only. nested.py and test_proton.py are HypXRland's, from to
 """
 
 import atexit
-import csv
 import math
 import os
 import pathlib
@@ -21,6 +20,8 @@ sys.path.insert(0, os.environ["S3D_TOOLS"])
 import nested  # noqa: E402
 import test_nested  # noqa: E402
 import test_proton  # noqa: E402
+import metrics  # noqa: E402
+from metrics import percentiles, session_frames  # noqa: E402, F401
 from test_nested import check  # noqa: E402, F401
 
 BUILD = pathlib.Path(os.environ["S3D_BUILD"])
@@ -120,53 +121,13 @@ class Rig(nested.Nested):
 
     def presented(self):
         """The output's frames: number, picture, committed, presented, refresh."""
-        with open(self.frames) as f:
-            return [[int(v) for v in line] for line in csv.reader(f) if len(line) == 5 and line[0].isdigit() and line[4]]
+        return metrics.window_frames(self.frames)
 
 
 def all_egl():
     """NVIDIA's Vulkan driver doesn't load if EGL may only use Mesa and there is no X display."""
     files = [str(f) for d in ("/etc/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d") for f in sorted(pathlib.Path(d).glob("*.json"))]
     return {"__EGL_VENDOR_LIBRARY_FILENAMES": ":".join(files)}
-
-
-def session_frames(path):
-    """The service's records of the apps' frames (monado_metrics.pb.h), as dictionaries."""
-    names = {1: "session", 2: "id", 4: "wake", 5: "gpu_wanted", 6: "display", 7: "period", 9: "predicted", 10: "woke", 11: "begin", 12: "delivered", 13: "gpu_done", 14: "discarded"}
-    data, at, out = pathlib.Path(path).read_bytes(), 0, []
-
-    def number(at):
-        value = shift = 0
-        while True:
-            byte = data[at]
-            value, shift, at = value | (byte & 127) << shift, shift + 7, at + 1
-            if byte < 128:
-                return value, at
-
-    def fields(at, end):
-        while at < end:
-            key, at = number(at)
-            kind = key & 7
-            if kind == 0:
-                value, at = number(at)
-            elif kind == 2:
-                size, at = number(at)
-                value, at = (at, at + size), at + size
-            else:
-                size = {1: 8, 5: 4}[kind]
-                value, at = None, at + size
-            yield key >> 3, value
-
-    try:
-        while at < len(data):
-            size, at = number(at)
-            for tag, value in fields(at, at + size):
-                if tag == 2:
-                    out.append({names[t]: v for t, v in fields(*value) if t in names})
-            at += size
-    except IndexError:
-        pass  # the record being written
-    return out
 
 
 class Game(test_proton.Sample):
@@ -182,9 +143,3 @@ def settle(n, seconds=1.0):
     n.ctl("dismissnotify")
     n.lua("hl.dispatch(hl.dsp.cursor.move({ x = 200, y = 200 }))")
     time.sleep(seconds)
-
-
-def percentiles(values):
-    v = sorted(values)
-    at = lambda p: v[min(len(v) - 1, math.ceil(p * len(v)) - 1)]
-    return f"p50 {at(0.5):.2f}, p95 {at(0.95):.2f}, p99 {at(0.99):.2f}, max {v[-1]:.2f}, n {len(v)}"
