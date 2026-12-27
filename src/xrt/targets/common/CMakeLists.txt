@@ -56,6 +56,11 @@ if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
 	target_sources(target_lists PRIVATE target_builder_steamvr.c)
 endif()
 
+if(XRT_BUILD_DRIVER_SCREEN3D)
+	target_sources(target_lists PRIVATE target_builder_screen3d.c)
+	target_link_libraries(target_lists PRIVATE drv_screen3d)
+endif()
+
 if(XRT_BUILD_DRIVER_SIMULATED)
 	target_sources(target_lists PRIVATE target_builder_simulated.c)
 endif()

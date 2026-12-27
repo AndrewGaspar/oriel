@@ -59,6 +59,10 @@ extern "C" {
 #define T_BUILDER_RGB_TRACKING
 #endif
 
+#if defined(XRT_BUILD_DRIVER_SCREEN3D) || defined(XRT_DOXYGEN)
+#define T_BUILDER_SCREEN3D
+#endif
+
 #if defined(XRT_BUILD_DRIVER_SIMULATED) || defined(XRT_DOXYGEN)
 #define T_BUILDER_SIMULATED
 #endif
@@ -156,6 +160,14 @@ t_builder_remote_create(void);
  */
 struct xrt_builder *
 t_builder_rgb_tracking_create(void);
+#endif
+
+#ifdef T_BUILDER_SCREEN3D
+/*!
+ * Builder for @ref drv_screen3d devices.
+ */
+struct xrt_builder *
+t_builder_screen3d_create(void);
 #endif
 
 #ifdef T_BUILDER_SIMULATED

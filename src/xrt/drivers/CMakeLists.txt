@@ -72,6 +72,21 @@ if(XRT_BUILD_DRIVER_DEPTHAI)
 	list(APPEND ENABLED_DRIVERS depthai)
 endif()
 
+if(XRT_BUILD_DRIVER_SCREEN3D)
+	add_library(
+		drv_screen3d STATIC
+		screen3d/s3d_device.c
+		screen3d/s3d_eye_source.h
+		screen3d/s3d_eyes_page.c
+		screen3d/s3d_eyes_page.h
+		screen3d/s3d_interface.h
+		screen3d/s3d_views.c
+		screen3d/s3d_views.h
+		)
+	target_link_libraries(drv_screen3d PRIVATE xrt-interfaces aux_os aux_math aux_util)
+	list(APPEND ENABLED_HEADSET_DRIVERS screen3d)
+endif()
+
 if(XRT_BUILD_DRIVER_SIMULATED)
 	add_library(
 		drv_simulated STATIC simulated/simulated_controller.c simulated/simulated_hmd.c

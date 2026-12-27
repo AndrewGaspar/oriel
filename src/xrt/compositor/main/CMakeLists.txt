@@ -83,6 +83,19 @@ if(XRT_HAVE_WAYLAND)
 		)
 	target_link_libraries(comp_main PRIVATE ${WAYLAND_LIBRARIES})
 
+	if(XRT_BUILD_DRIVER_SCREEN3D)
+		list(
+			APPEND
+			WL_PROTOS_XML
+			${WL_PROTOS_PKG_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml
+			${WL_PROTOS_PKG_DIR}/stable/presentation-time/presentation-time.xml
+			${WL_PROTOS_PKG_DIR}/stable/viewporter/viewporter.xml
+			${WL_PROTOS_PKG_DIR}/staging/xdg-toplevel-tag/xdg-toplevel-tag-v1.xml
+			)
+
+		target_sources(comp_main PRIVATE comp_window_screen3d.c)
+	endif()
+
 	if(XRT_HAVE_WAYLAND_DIRECT)
 		list(APPEND WL_PROTOS_XML ${WL_PROTOS_PKG_DIR}/staging/drm-lease/drm-lease-v1.xml)
 

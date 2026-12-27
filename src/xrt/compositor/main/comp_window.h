@@ -14,6 +14,7 @@
 #include "main/comp_target_swapchain.h"
 #include "main/comp_compositor.h"
 
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_config_os.h"
 
 #ifdef __cplusplus
@@ -61,6 +62,16 @@ struct comp_target *
 comp_window_wayland_create(struct comp_compositor *c);
 
 extern const struct comp_target_factory comp_target_factory_wayland;
+
+#ifdef XRT_BUILD_DRIVER_SCREEN3D
+/*!
+ * A window with both views side by side, for a 3D screen that the desktop's compositor drives. Is used by itself for a
+ * device with xrt_hmd_parts::fixed_screen.
+ *
+ * @ingroup comp_main
+ */
+extern const struct comp_target_factory comp_target_factory_screen3d;
+#endif
 
 /*!
  * Create a direct surface to a HMD using Wayland.

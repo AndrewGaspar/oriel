@@ -388,9 +388,18 @@ option_with_deps(XRT_BUILD_DRIVER_XREAL_AIR "Enable Xreal Air HMD driver" DEPEND
 option_with_deps(XRT_BUILD_DRIVER_SIMULAVR "Enable simula driver" DEPENDS XRT_HAVE_REALSENSE)
 option_with_deps(XRT_BUILD_DRIVER_SOLARXR "Enable SolarXR driver" DEPENDS XRT_HAVE_LINUX XRT_MODULE_IPC)
 option(XRT_BUILD_DRIVER_SIMULATED "Enable simulated driver" ON)
+# Off by default: it needs a desktop that shows side by side windows in 3D, and to be the only thing in the service.
+option(XRT_BUILD_DRIVER_SCREEN3D "Enable driver for a 3D monitor with eye tracking" OFF)
+if(XRT_BUILD_DRIVER_SCREEN3D AND NOT (XRT_HAVE_LINUX AND XRT_HAVE_WAYLAND AND XRT_MODULE_COMPOSITOR_MAIN))
+	message(FATAL_ERROR "XRT_BUILD_DRIVER_SCREEN3D needs Linux, XRT_HAVE_WAYLAND and XRT_MODULE_COMPOSITOR_MAIN")
+endif()
 
 option(XRT_BUILD_SAMPLES "Enable compiling sample code implementations that will not be linked into any final targets" ON)
 set(XRT_IPC_MSG_SOCK_FILENAME monado_comp_ipc CACHE STRING "Service socket filename")
+if(XRT_BUILD_DRIVER_SCREEN3D AND XRT_IPC_MSG_SOCK_FILENAME STREQUAL "monado_comp_ipc")
+	# This socket means that there is a headset: apps, and HypXRland, wait for it and start a session on it.
+	message(FATAL_ERROR "XRT_BUILD_DRIVER_SCREEN3D needs an XRT_IPC_MSG_SOCK_FILENAME of its own")
+endif()
 set(XRT_IPC_SERVICE_PID_FILENAME monado.pid CACHE STRING "Service pidfile filename")
 set(XRT_OXR_RUNTIME_SUFFIX monado CACHE STRING "OpenXR client library suffix")
 set(XRT_OPENVR_STATE_TRACKER_INSTALL_DIR "share" CACHE STRING "Install the OpenVR state tracker to this directory root.")
@@ -485,6 +494,7 @@ list(
 	"CONTACTGLOVE"
 	"DAYDREAM"
 	"SIMULATED"
+	"SCREEN3D"
 	"HANDTRACKING"
 	"HDK"
 	"HYDRA"
@@ -770,6 +780,7 @@ message(STATUS "#    DRIVER_RIFT_S:               ${XRT_BUILD_DRIVER_RIFT_S}")
 message(STATUS "#    DRIVER_ROKID:                ${XRT_BUILD_DRIVER_ROKID}")
 message(STATUS "#    DRIVER_SIMULATED:            ${XRT_BUILD_DRIVER_SIMULATED}")
 message(STATUS "#    DRIVER_SIMULAVR:             ${XRT_BUILD_DRIVER_SIMULAVR}")
+message(STATUS "#    DRIVER_SCREEN3D:             ${XRT_BUILD_DRIVER_SCREEN3D}")
 message(STATUS "#    DRIVER_SURVIVE:              ${XRT_BUILD_DRIVER_SURVIVE}")
 message(STATUS "#    DRIVER_TWRAP:                ${XRT_BUILD_DRIVER_TWRAP}")
 message(STATUS "#    DRIVER_UVC:                  ${XRT_BUILD_DRIVER_UVC}")
