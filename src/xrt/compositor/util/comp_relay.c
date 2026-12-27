@@ -172,17 +172,10 @@ comp_relay_create(struct vk_bundle *comp_vk, int gpu_index, bool any_queue)
 		goto err_device;
 	}
 
-	ret = vk_cmd_pool_init(vk, &relay->pool, 0);
-	if (ret != VK_SUCCESS) {
-		goto err_mutex;
-	}
-
 	VK_INFO(comp_vk, "Copying the images of apps on their GPU, with queue family %u", family);
 
 	return relay;
 
-err_mutex:
-	vk_deinit_mutex(vk);
 err_device:
 	vk->vkDestroyDevice(device, NULL);
 err_free:
@@ -200,7 +193,6 @@ comp_relay_destroy(struct comp_relay **relay_ptr)
 
 	struct vk_bundle *vk = &relay->vk;
 	vk->vkDeviceWaitIdle(vk->device);
-	vk_cmd_pool_destroy(vk, &relay->pool);
 	vk->vkDestroyDevice(vk->device, NULL);
 	vk_deinit_mutex(vk);
 
@@ -268,7 +260,7 @@ record_copy(struct comp_relay_images *cri, uint32_t index)
 	VkImage dst = cri->shared.images[index].handle;
 
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &cri->relay->pool, 0, &cmd);
+	VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &cri->pool, 0, &cmd);
 	if (ret != VK_SUCCESS) {
 		return ret;
 	}
@@ -344,11 +336,11 @@ create_copies(struct comp_relay_images *cri)
 	const VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 	VkResult ret = vk->vkCreateFence(vk->device, &fence_info, NULL, &cri->fence);
 
-	vk_cmd_pool_lock(&cri->relay->pool);
+	vk_cmd_pool_lock(&cri->pool);
 	for (uint32_t i = 0; ret == VK_SUCCESS && i < cri->shared.image_count; i++) {
 		ret = record_copy(cri, i);
 	}
-	vk_cmd_pool_unlock(&cri->relay->pool);
+	vk_cmd_pool_unlock(&cri->pool);
 
 	return ret;
 }
@@ -364,8 +356,15 @@ comp_relay_images_create(struct comp_relay *relay,
 	struct comp_relay_images *cri = U_TYPED_CALLOC(struct comp_relay_images);
 	cri->relay = relay;
 
-	VkResult ret = vk_ic_allocate(&relay->vk, info, image_count, &cri->app);
+	VkResult ret = vk_cmd_pool_init(&relay->vk, &cri->pool, 0);
 	if (ret != VK_SUCCESS) {
+		free(cri);
+		return ret;
+	}
+
+	ret = vk_ic_allocate(&relay->vk, info, image_count, &cri->app);
+	if (ret != VK_SUCCESS) {
+		vk_cmd_pool_destroy(&relay->vk, &cri->pool);
 		free(cri);
 		return ret;
 	}
@@ -445,7 +444,7 @@ comp_relay_images_copy(struct comp_relay_images *cri, uint32_t index)
 	    .commandBufferCount = 1,
 	    .pCommandBuffers = &cri->cmds[index],
 	};
-	VkResult ret = vk_cmd_pool_submit(vk, &cri->relay->pool, 1, &submit, cri->fence);
+	VkResult ret = vk_cmd_pool_submit(vk, &cri->pool, 1, &submit, cri->fence);
 	if (ret != VK_SUCCESS) {
 		return ret;
 	}
@@ -471,16 +470,10 @@ comp_relay_images_destroy(struct comp_relay_images **cri_ptr)
 	struct vk_bundle *vk = &cri->relay->vk;
 
 	// Every copy was waited for, unless that failed.
-	vk_cmd_pool_lock(&cri->relay->pool);
 	vk_queue_lock(vk->main_queue);
 	vk->vkDeviceWaitIdle(vk->device);
 	vk_queue_unlock(vk->main_queue);
-	for (uint32_t i = 0; i < ARRAY_SIZE(cri->cmds); i++) {
-		if (cri->cmds[i] != VK_NULL_HANDLE) {
-			vk->vkFreeCommandBuffers(vk->device, cri->relay->pool.pool, 1, &cri->cmds[i]);
-		}
-	}
-	vk_cmd_pool_unlock(&cri->relay->pool);
+	vk_cmd_pool_destroy(vk, &cri->pool); // Frees the command buffers too.
 
 	if (cri->fence != VK_NULL_HANDLE) {
 		vk->vkDestroyFence(vk->device, cri->fence, NULL);

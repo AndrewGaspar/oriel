@@ -29,7 +29,6 @@ extern "C" {
 struct comp_relay
 {
 	struct vk_bundle vk;
-	struct vk_cmd_pool pool;
 };
 
 /*!
@@ -40,6 +39,9 @@ struct comp_relay
 struct comp_relay_images
 {
 	struct comp_relay *relay;
+
+	//! Of its own, a shared one would keep the memory of the most swapchains that there ever were.
+	struct vk_cmd_pool pool;
 
 	//! The app's.
 	struct vk_image_collection app;
