@@ -247,7 +247,7 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
 		bool blocked = false;
 		switch (XRT_GET_INPUT_TYPE(src->name)) {
 		case XRT_INPUT_TYPE_POSE: //
-			blocked = iob->block_poses && dst->name != XRT_INPUT_GENERIC_HEAD_POSE;
+			blocked = iob->block_poses && src->name != XRT_INPUT_GENERIC_HEAD_POSE;
 			break;
 		case XRT_INPUT_TYPE_HAND_TRACKING: //
 			blocked = iob->block_hand_tracking;
@@ -257,7 +257,8 @@ send_device_inputs(volatile struct ipc_client_state *ics, struct xrt_device *xde
 		case XRT_INPUT_TYPE_VEC2_MINUS_ONE_TO_ONE:
 		case XRT_INPUT_TYPE_VEC3_MINUS_ONE_TO_ONE:
 		case XRT_INPUT_TYPE_BOOLEAN: //
-			blocked = iob->block_inputs;
+			// Being worn is state of the headset, not user input.
+			blocked = iob->block_inputs && src->name != XRT_INPUT_GENERIC_HEAD_DETECT;
 			break;
 		// Don't block face or body tracking.
 		case XRT_INPUT_TYPE_BODY_TRACKING:
