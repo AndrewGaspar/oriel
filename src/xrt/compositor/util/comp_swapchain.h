@@ -47,6 +47,12 @@ struct comp_swapchain_shared
 	//! Thread object for safely destroying swapchain.
 	struct u_threading_stack destroy_swapchains;
 
+	//! Protects @ref idle, and is held while destroying because of it.
+	struct os_mutex idle_mutex;
+
+	//! Nothing is drawn, see @ref comp_swapchain_shared_set_idle.
+	bool idle;
+
 	struct vk_cmd_pool pool;
 
 	//! For apps on another GPU, NULL if there are none or they render into our images. Owned by the compositor.
@@ -213,6 +219,16 @@ comp_swapchain_shared_destroy(struct comp_swapchain_shared *cscs, struct vk_bund
  */
 void
 comp_swapchain_shared_garbage_collect(struct comp_swapchain_shared *cscs);
+
+/*!
+ * While idle, swapchains are destroyed right away. Nobody would collect them:
+ * that is done after drawing a frame, and the next one may be hours away. Must
+ * only be set if the GPU doesn't use any of them. Starts out as not idle.
+ *
+ * @ingroup comp_util
+ */
+void
+comp_swapchain_shared_set_idle(struct comp_swapchain_shared *cscs, bool idle);
 
 
 /*

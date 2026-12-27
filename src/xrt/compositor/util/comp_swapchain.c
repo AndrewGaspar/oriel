@@ -43,7 +43,15 @@ swapchain_destroy(struct xrt_swapchain *xsc)
 
 	VK_DEBUG(sc->vk, "%p DESTROY(not-actual)", (void *)sc);
 
-	u_threading_stack_push(&sc->cscs->destroy_swapchains, sc);
+	struct comp_swapchain_shared *cscs = sc->cscs;
+
+	os_mutex_lock(&cscs->idle_mutex);
+	if (cscs->idle) {
+		sc->real_destroy(sc);
+	} else {
+		u_threading_stack_push(&cscs->destroy_swapchains, sc);
+	}
+	os_mutex_unlock(&cscs->idle_mutex);
 }
 
 static xrt_result_t
@@ -728,6 +736,17 @@ comp_swapchain_shared_garbage_collect(struct comp_swapchain_shared *cscs)
 	while ((sc = u_threading_stack_pop(&cscs->destroy_swapchains))) {
 		sc->real_destroy(sc);
 	}
+}
+
+void
+comp_swapchain_shared_set_idle(struct comp_swapchain_shared *cscs, bool idle)
+{
+	os_mutex_lock(&cscs->idle_mutex);
+	if (idle) {
+		comp_swapchain_shared_garbage_collect(cscs);
+	}
+	cscs->idle = idle;
+	os_mutex_unlock(&cscs->idle_mutex);
 }
 
 

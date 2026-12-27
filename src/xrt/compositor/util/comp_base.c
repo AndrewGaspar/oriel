@@ -243,6 +243,7 @@ comp_base_init(struct comp_base *cb)
 	iface->wait_frame = base_wait_frame;
 
 	u_threading_stack_init(&cb->cscs.destroy_swapchains);
+	os_mutex_init(&cb->cscs.idle_mutex);
 
 	os_precise_sleeper_init(&cb->sleeper);
 }
@@ -253,4 +254,5 @@ comp_base_fini(struct comp_base *cb)
 	os_precise_sleeper_deinit(&cb->sleeper);
 
 	u_threading_stack_fini(&cb->cscs.destroy_swapchains);
+	os_mutex_destroy(&cb->cscs.idle_mutex);
 }

@@ -144,6 +144,8 @@ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_sessi
 	struct comp_compositor *c = comp_compositor(xc);
 	COMP_DEBUG(c, "BEGIN_SESSION");
 
+	comp_swapchain_shared_set_idle(&c->base.cscs, false);
+
 	// clang-format off
 	if (c->deferred_surface) {
 		if (!compositor_init_window_post_vulkan(c) ||
@@ -184,6 +186,13 @@ compositor_session_cleanup(struct comp_compositor *c)
 #endif
 		comp_target_destroy(&c->target);
 	}
+
+	// The last frame may still be on its way to a target that we keep.
+	struct vk_bundle *vk = get_vk(c);
+	vk_queue_lock(vk->main_queue);
+	vk->vkDeviceWaitIdle(vk->device);
+	vk_queue_unlock(vk->main_queue);
+	comp_swapchain_shared_set_idle(&c->base.cscs, true);
 }
 
 static xrt_result_t
@@ -834,6 +843,7 @@ compositor_init_vulkan(struct comp_compositor *c)
 	if (xret != XRT_SUCCESS) {
 		return false;
 	}
+	comp_swapchain_shared_set_idle(&c->base.cscs, true);
 
 	return true;
 }
