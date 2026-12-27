@@ -1,3 +1,47 @@
+# Oriel
+
+Oriel is an OpenXR runtime for Linux, and a fork of [Monado](https://monado.freedesktop.org/).
+It lives at <https://github.com/AndrewGaspar/oriel>.
+
+**Oriel is not affiliated with, endorsed by or supported by the Monado project or
+Collabora.** If something here does not work, please open an issue
+[in the Oriel repository](https://github.com/AndrewGaspar/oriel/issues) and not with
+Monado, even if the program or log message in question says "Monado". If you are not
+after one of the additions below, you most likely want Monado itself.
+
+What Oriel adds:
+
+* XREAL Air 2 Ultra: cameras, 6DoF tracking with fallback to 3DoF, calibration, plane
+  detection, wear detection, and tools to record and replay sessions, on top of Monado's
+  XREAL Air driver (`src/xrt/drivers/xreal_air`, `src/xrt/auxiliary/tracking/t_plane_*`,
+  `src/xrt/targets/cli`).
+* Vulkan applications that render on another GPU than the compositor. Images are shared as
+  linear dma-bufs. Set `XRT_COMPOSITOR_CLIENT_GPU` for the service to a DRM node such as
+  `renderD128`, or to a device UUID, to tell applications which GPU to use.
+* Real-time thread priority and high Vulkan queue priority are opt-in and bounded
+  (`XRT_COMPOSITOR_THREAD_REALTIME`, `XRT_COMPOSITOR_THREAD_RT_PRIORITY`,
+  `XRT_COMPOSITOR_VK_GLOBAL_PRIORITY`), and clients time out when the service hangs.
+
+Everything else is Monado's work. `git diff` against the last merged Monado commit shows
+exactly what differs.
+
+Names inside the source tree, and those of programs, libraries, sockets and environment
+variables, are still Monado's. An installed Oriel therefore takes the place of an
+installed Monado.
+
+Changes from Monado come in as merges of an upstream commit, never by rebasing, so the
+history of both sides stays intact. The merge commit's message names the upstream commit
+and explains how conflicts were settled. To see the last one:
+`git log --merges --first-parent -1`.
+
+Oriel is distributed under the same licences as Monado, see [LICENSE](LICENSE) and
+[LICENSES](LICENSES). Copyright notices and authorship are kept as they are.
+
+The rest of this file is Monado's README, where links and contact addresses are those of
+the Monado project.
+
+---
+
 # Monado - XR Runtime (XRT)
 
 <!--
