@@ -164,7 +164,7 @@ t_builder_roles_helper_open_system(struct xrt_builder *xb,
 	    xsysd->static_xdev_count,           // xdev_count
 	    false,                              // root_is_unbounded
 	    &tbo.T_stage_local,                 // T_stage_local
-	    true,                               // per_app_local_spaces
+	    !tbo.fixed_local_space,             // per_app_local_spaces
 	    out_xso);                           // out_xso
 
 	return XRT_SUCCESS;

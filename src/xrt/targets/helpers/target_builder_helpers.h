@@ -55,6 +55,12 @@ struct t_builder_options
 	//! The offset from stage -> local space, defaulting to a 1.6m height adjustment.
 	struct xrt_pose T_stage_local;
 
+	/*!
+	 * Local space is where @ref T_stage_local says, the same for all apps. By default each app gets its own, where
+	 * the head is when the app starts.
+	 */
+	bool fixed_local_space;
+
 	struct xrt_device *head;
 	struct xrt_device *eyes;
 	struct xrt_device *face;
