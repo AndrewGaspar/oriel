@@ -48,10 +48,16 @@ for v in $(compgen -e | grep -E '^(S3D|MOD|SCREEN3D|XRT|U_PACING|SD)_' || true);
 	env+=(-e "$v")
 done
 
+# The service, the game and the compositor write logs from the threads that make pictures, and a disk that is busy
+# with something else can hold them there for half a second. So /tmp and the logs are in memory, and rig.py copies the
+# logs of a run that failed to S3D_LOGS. S3D_KEEP=1 copies them always, S3D_LOGS_ON_DISK=1 is the way to see the effect.
+logs=(--tmpfs /tmp:mode=1777 -e DXR_LOGS=/tmp/logs)
+[[ -z ${S3D_LOGS_ON_DISK:-} ]] || logs=(-e DXR_LOGS="$S3D_LOGS")
+
 exec podman run --rm --init --name "oriel-${S3D_NAME:-$$}-disp" --network none --userns=keep-id \
 	--security-opt label=disable --ulimit core=0 --entrypoint '' --device "$node" "${gpu[@]}" --shm-size 2g \
 	--tmpfs "/run/user/$UID:mode=1777" "${mounts[@]}" -w "$HERE" "${env[@]}" \
 	-e HOME="$HOME" -e PYTHONDONTWRITEBYTECODE=1 -e PROTON="$PROTON" \
-	-e DXR_RENDER_NODE="$node" -e DXR_LOGS="$S3D_LOGS" -e DXR_GPU="${S3D_GAME_GPU:-amd}" \
+	-e DXR_RENDER_NODE="$node" -e S3D_LOGS="$S3D_LOGS" "${logs[@]}" -e DXR_GPU="${S3D_GAME_GPU:-amd}" \
 	-e DXR_FAKE_HELPER="$S3D_COMPOSITOR/hypxr-srweave-fake" -e HYPRLAND_BUILD="$S3D_COMPOSITOR" \
 	-e OUT="$S3D_CACHE/hypxr" -e VK_LOADER_DRIVERS_SELECT='*radeon*' "$S3D_IMAGE" "$@"

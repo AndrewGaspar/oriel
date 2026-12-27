@@ -14,6 +14,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 
@@ -24,6 +25,7 @@ import rig
 from rig import FULL, Rig, check, game_view, nested, percentiles, session_frames, settle
 from test_proton import MARKERS, check_picture, eye_pair, game_pixels, look, view_error
 
+HERE = pathlib.Path(__file__).resolve().parent
 BACKGROUND = (64, 64, 137)  # (0.05, 0.05, 0.25) in sRGB
 
 
@@ -286,6 +288,108 @@ def lost_device(n, s, name):
     return bool(s.all("present")) or re.search(r"DEVICE_LOST|device lost|DEVICE_REMOVED", (n.logs / f"{name}.log").read_text(errors="replace"), re.I) is not None
 
 
+STAGES = ("instance", "session", "swapchain", "begin", "wait", "frame", "acquired", "waited", "drawn", "released", "ended", "later", "quit")
+
+
+def vk_client(n, *args, timeout=30, on_line=None, **env):
+    """The small app of vk_client.cpp, which needs no Wine. Returns its exit code and what it said."""
+    exe = rig.WORK / "vk_client"
+    if not exe.exists() or exe.stat().st_mtime < (HERE / "vk_client.cpp").stat().st_mtime:
+        subprocess.run(["g++", "-std=c++20", "-O1", "-Wall", "-rdynamic", HERE / "vk_client.cpp", "-o", exe, "-lopenxr_loader", "-lvulkan", "-ldl"], check=True)
+    with open(n.logs / "vk_client.log", "ab") as log:
+        proc = subprocess.Popen([exe, *map(str, args)], env={**n.env, **n.xr_env(), **{k: str(v) for k, v in env.items()}}, stdout=subprocess.PIPE, stderr=log, text=True, cwd=n.home)
+    killer = threading.Timer(timeout, proc.kill)
+    killer.start()
+    said = []
+    for line in proc.stdout:
+        said.append(line.strip().split(","))
+        if on_line:
+            on_line(said[-1])
+    killer.cancel()
+    return proc.wait(), said
+
+
+def open_files(proc):
+    """What a process has open, sorted, without the numbers in the names."""
+    names = []
+    for f in pathlib.Path(f"/proc/{proc.pid}/fd").iterdir():
+        try:
+            names.append(re.sub(r"\d+", "N", os.readlink(f)))
+        except FileNotFoundError:
+            pass
+    return Counter(names)
+
+
+def test_deaths():
+    count = int(os.environ.get("S3D_DEATHS", "200"))
+    print(f"deaths: {count} apps that kill themselves or lose their device, at {len(STAGES)} points each, one service")
+    with Rig() as n:
+        service = n.service()
+        n.eyes("--at", "0,0.12,0.65")
+        kinds = list(itertools.product(("die", "lose"), STAGES))
+        odd, first = [], None
+        for i in range(count):
+            mode, stage = kinds[i % len(kinds)]
+            code, said = vk_client(n, mode, stage)
+            if ["stage", stage] not in said or code != (-9 if mode == "die" else 0):
+                odd.append((mode, stage, code, said[-2:]))
+            if i == len(kinds) - 1:  # everything happened once, so what it keeps on purpose is there
+                time.sleep(1)
+                first = open_files(service)
+        time.sleep(1)
+        last = open_files(service)
+        check("each app ended as it should", not odd, f"{len(odd)} did not: {odd[:3]}" if odd else f"{count} of {count}")
+        check("the service still runs", service.poll() is None)
+        check("the service doesn't leak files", last == first, f"{sum(first.values())} to {sum(last.values())}, more: {dict(last - first)}, fewer: {dict(first - last)}")
+        s = n.game()
+        settle(n)
+        picture(n, s, "after all of them", (0, 0.12, 0.65))
+        s.close()
+
+
+def test_destroy():
+    print("destroy: an app that destroys its swapchains when the GPU isn't done, is stuck, or is gone")
+    with Rig() as n:
+        n.service()
+        value = lambda said, name: next(([float(v) if v.replace(".", "").replace("-", "").isdigit() else v for v in line[1:]] for line in said if line[0] == name), None)
+
+        code, said = vk_client(n, "busy")
+        chains, session, _, freed, _, in_use = value(said, "quit")
+        check("busy: nothing is freed while the GPU uses it", code == 0 and freed > 0 and in_use == 0, f"{in_use:.0f} of {freed:.0f}, waited {chains:.1f} ms")
+
+        for stage in ("drawn", "later", "quit"):
+            code, said = vk_client(n, "lose", stage)
+            chains, session, *_ = value(said, "quit")
+            check(f"lost, {stage}: no waiting for a device that is lost", code == 0 and chains + session < 100, f"{chains:.1f} + {session:.1f} ms")
+
+            code, said = vk_client(n, "stuck", stage, VKC_SWAPCHAINS=6)
+            chains, session, *_ = value(said, "quit")
+            check(f"stuck, {stage}: six swapchains take no longer than one", code == 0 and chains + session < 1500, f"{chains:.1f} + {session:.1f} ms")
+
+        # Two swapchains with a submit each in acquire and release, and then the fence for the frame.
+        for at in range(1, 6):
+            shots = []
+
+            def shoot(line):
+                if line[0] == "fail":  # it holds its last picture now
+                    time.sleep(0.7)
+                    shots.append(look(n, n.logs / f"fail-{at}.png", FULL))
+
+            code, said = vk_client(n, "fail", at, on_line=shoot)
+            errors = [line[1:] for line in said if line[0] == "error"]
+            check(f"submit {at} fails: one error, and the app goes on", code == 0 and value(said, "fail") == [1] and len(errors) == 1, str(errors or said[-3:]))
+            seen = [pane[pane.shape[0] // 2, pane.shape[1] // 2] for pane in shots[0]]
+            check(f"submit {at} fails: the last picture is on the screen, not an older one", all(abs(c - (0, 255, 0)).sum() < 60 for c in seen), str([list(map(int, c)) for c in seen]))
+
+
+def test_cost():
+    """No check: for comparing two builds, with S3D_BUILD."""
+    with Rig() as n:
+        n.service()
+        code, said = vk_client(n, "frames", 1200, VKC_SWAPCHAINS=6, timeout=60)
+        print("     ", ",".join(next(line for line in said if line[0] == "cost")), f"exit {code}")
+
+
 def test_launches():
     count = int(os.environ.get("S3D_LAUNCHES", "20"))
     print(f"launches: {count} games, one service")
@@ -383,7 +487,8 @@ def rate(n, seconds, skip=2):
 
 
 def test_pace():
-    for hz, viewer in itertools.product((60, 120, 165), ("still", "moving")):
+    rates = [int(hz) for hz in os.environ.get("S3D_PACE_HZ", "60,120,165").split(",")]
+    for hz, viewer in itertools.product(rates, ("still", "moving")):
         with Rig(hz=hz) as n:
             print(f"pace: a screen with {hz} Hz, {viewer} viewer")
             n.service()

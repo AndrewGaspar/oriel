@@ -5,10 +5,13 @@
 Runs in container.sh only. nested.py and test_proton.py are HypXRland's, from tools/displayxr.
 """
 
+import atexit
 import csv
 import math
 import os
 import pathlib
+import shutil
+import signal
 import sys
 import time
 
@@ -28,6 +31,23 @@ SOCKET, OTHER_SOCKETS = "oriel_screen3d_ipc", ("monado_comp_ipc", "wivrn")
 NVIDIA = os.environ.get("S3D_GAME_GPU") == "nvidia"
 NVIDIA_NODE = os.environ.get("S3D_NVIDIA_NODE", "renderD128")
 FULL = (0, 0, *nested.PANEL_PX)
+
+LOGS, KEPT = pathlib.Path(os.environ["DXR_LOGS"]), pathlib.Path(os.environ["S3D_LOGS"])
+
+
+def keep_logs(always=False):
+    """Logs are in memory while a test runs, see container.sh. Those of a run that passed are of no use later."""
+    if LOGS != KEPT and LOGS.is_dir() and (always or test_nested.FAILED or os.environ.get("S3D_KEEP")):
+        shutil.copytree(LOGS, KEPT, dirs_exist_ok=True)
+
+
+def stopped(*_):
+    keep_logs(always=True)
+    os._exit(1)
+
+
+atexit.register(keep_logs)
+signal.signal(signal.SIGTERM, stopped)
 
 test_proton.WORK = WORK
 if "S3D_SAMPLE" in os.environ:
@@ -53,7 +73,7 @@ class Rig(nested.Nested):
 
     def __init__(self, scale=1.5, xwayland=True, **kw):
         Rig.made += 1
-        super().__init__(scale=scale, xwayland=xwayland, plugin=False, log_dir=pathlib.Path(os.environ["DXR_LOGS"]) / str(Rig.made), **kw)
+        super().__init__(scale=scale, xwayland=xwayland, plugin=False, log_dir=LOGS / str(Rig.made), **kw)
         self.services = 0
 
     @staticmethod
