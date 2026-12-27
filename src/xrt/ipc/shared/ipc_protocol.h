@@ -321,6 +321,9 @@ struct ipc_shared_memory
 		uint32_t view_count;
 		enum xrt_blend_mode blend_modes[XRT_MAX_DEVICE_BLEND_MODES];
 		uint32_t blend_mode_count;
+#ifdef XRT_FEATURE_OPENXR_FIXED_SCREEN
+		struct xrt_fixed_screen fixed_screen;
+#endif
 	} hmd;
 
 	struct ipc_layer_slot slots[IPC_MAX_SLOTS];

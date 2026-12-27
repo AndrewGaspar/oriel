@@ -303,6 +303,9 @@ oxr_xrStructureTypeToString(XrInstance instance, XrStructureType value, char buf
 	switch (value) {
 		XR_LIST_ENUM_XrStructureType(MAKE_TYPE_CASE);
 	default:
+#ifdef OXR_HAVE_ORIELX_fixed_screen
+		EXT_TYPE(XR_TYPE_VIEW_FIXED_SCREEN_ORIELX)
+#endif
 #ifdef OXR_HAVE_MNDX_xdev_space
 		EXT_TYPE(XR_TYPE_SYSTEM_XDEV_SPACE_PROPERTIES_MNDX)
 		EXT_TYPE(XR_TYPE_CREATE_XDEV_LIST_INFO_MNDX)
@@ -354,6 +357,9 @@ oxr_xrStructureTypeToString2KHR(XrInstance instance,
 	switch (value) {
 		XR_LIST_ENUM_XrStructureType(MAKE_TYPE_CASE);
 	default:
+#ifdef OXR_HAVE_ORIELX_fixed_screen
+		EXT_TYPE(XR_TYPE_VIEW_FIXED_SCREEN_ORIELX)
+#endif
 #ifdef OXR_HAVE_MNDX_xdev_space
 		EXT_TYPE(XR_TYPE_SYSTEM_XDEV_SPACE_PROPERTIES_MNDX)
 		EXT_TYPE(XR_TYPE_CREATE_XDEV_LIST_INFO_MNDX)

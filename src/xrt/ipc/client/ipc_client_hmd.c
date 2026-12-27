@@ -348,6 +348,10 @@ ipc_client_hmd_create(struct ipc_connection *ipc_c,
 		ich->base.hmd->views[i].display.h_pixels = ipc_c->ism->hmd.views[i].display.h_pixels;
 	}
 
+#ifdef XRT_FEATURE_OPENXR_FIXED_SCREEN
+	ich->base.hmd->fixed_screen = ism->hmd.fixed_screen;
+#endif
+
 	// Distortion information, fills in xdev->compute_distortion().
 	u_distortion_mesh_set_none(&ich->base);
 

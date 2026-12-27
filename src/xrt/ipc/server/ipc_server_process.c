@@ -270,6 +270,9 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 			ism->hmd.blend_modes[i] = xhmd->blend_modes[i];
 		}
 		ism->hmd.blend_mode_count = xhmd->blend_mode_count;
+#ifdef XRT_FEATURE_OPENXR_FIXED_SCREEN
+		ism->hmd.fixed_screen = xhmd->fixed_screen;
+#endif
 	}
 
 	// Assign all of the roles.

@@ -827,6 +827,33 @@ xrt_to_view_state_flags(enum xrt_space_relation_flags flags)
 	return res;
 }
 
+#ifdef OXR_HAVE_ORIELX_fixed_screen
+static void
+fill_in_fixed_screen(const struct xrt_fixed_screen *xfs,
+                     const struct xrt_space_relation *T_base_xdev,
+                     XrViewStateFlags view_state_flags,
+                     XrViewFixedScreenORIELX *out_screen)
+{
+	// Keep the chain, clear the rest.
+	*out_screen = (XrViewFixedScreenORIELX){.type = out_screen->type, .next = out_screen->next};
+	if (!xfs->active) {
+		return;
+	}
+
+	struct xrt_pose pose;
+	math_pose_transform(&T_base_xdev->pose, &xfs->pose, &pose);
+
+	out_screen->isFixedScreen = XR_TRUE;
+	out_screen->isViewerTracked = (view_state_flags & XR_VIEW_STATE_POSITION_TRACKED_BIT) != 0;
+	OXR_XRT_POSE_TO_XRPOSEF(pose, out_screen->pose);
+	out_screen->size = (XrExtent2Df){xfs->size.x, xfs->size.y};
+	out_screen->physicalSize = (XrExtent2Df){xfs->physical_size_m.x, xfs->physical_size_m.y};
+	out_screen->screenPixels = (XrExtent2Di){xfs->pixels.w, xfs->pixels.h};
+	// The compositor covers the whole screen, for now.
+	out_screen->pictureRect = (XrRect2Di){{0, 0}, out_screen->screenPixels};
+}
+#endif
+
 XrResult
 oxr_session_locate_views(struct oxr_logger *log,
                          struct oxr_session *sess,
@@ -1014,6 +1041,17 @@ oxr_session_locate_views(struct oxr_logger *log,
 	} else {
 		oxr_slog_cancel(&slog);
 	}
+
+#ifdef OXR_HAVE_ORIELX_fixed_screen
+	XrViewFixedScreenORIELX *screen = NULL;
+	if (sess->sys->inst->extensions.ORIELX_fixed_screen) {
+		screen = OXR_GET_OUTPUT_FROM_CHAIN(viewState->next, XR_TYPE_VIEW_FIXED_SCREEN_ORIELX,
+		                                   XrViewFixedScreenORIELX);
+	}
+	if (screen != NULL) {
+		fill_in_fixed_screen(&xdev->hmd->fixed_screen, &T_base_xdev, viewState->viewStateFlags, screen);
+	}
+#endif
 
 	return oxr_session_success_result(sess);
 }
