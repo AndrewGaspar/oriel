@@ -172,6 +172,9 @@ teardown_all(struct ipc_server *s)
 	// Client threads reference the resources destroyed below; wait them out first.
 	ipc_server_stop_and_join_client_threads(s);
 
+	// Uses the head device.
+	ipc_server_presence_fini(&s->presence);
+
 	xrt_syscomp_destroy(&s->xsysc);
 
 	xrt_space_overseer_destroy(&s->xso);
@@ -328,6 +331,14 @@ init_all(struct ipc_server *s,
 	if (ret < 0) {
 		IPC_ERROR(s, "Global state lock mutex failed to init!");
 		// Do not call teardown_all here, os_mutex_destroy will assert.
+		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
+	}
+
+	// Nor should this, and teardown_all needs it.
+	ret = ipc_server_presence_init(&s->presence);
+	if (ret != 0) {
+		IPC_ERROR(s, "User presence failed to init!");
+		os_mutex_destroy(&s->global_state.lock);
 		return XRT_ERROR_SYNC_PRIMITIVE_CREATION_FAILED;
 	}
 
@@ -859,6 +870,8 @@ ipc_server_init_system_if_available_locked(struct ipc_server *s,
 		if (available) {
 			xret = xrt_instance_create_system(s->xinst, &s->xsys, &s->xsysd, &s->xso, &s->xsysc);
 			IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create_system", error);
+
+			ipc_server_presence_start(&s->presence, s->xsysd->static_roles.head);
 		}
 	}
 

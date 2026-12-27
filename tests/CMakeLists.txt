@@ -47,6 +47,12 @@ endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform tests_oxr_client_device)
 endif()
+if(XRT_FEATURE_OPENXR
+   AND XRT_FEATURE_OPENXR_HEADLESS
+   AND XRT_FEATURE_OPENXR_USER_PRESENCE
+	)
+	list(APPEND tests tests_oxr_presence)
+endif()
 if(XRT_HAVE_OPENGL
    AND XRT_HAVE_OPENGL_GLX
    AND XRT_HAVE_SDL2
@@ -71,7 +77,7 @@ if(XRT_BUILD_DRIVER_XREAL_AIR)
 	     )
 endif()
 if(TARGET ipc_server)
-	list(APPEND tests tests_ipc_thread_shutdown)
+	list(APPEND tests tests_ipc_presence tests_ipc_thread_shutdown)
 endif()
 
 foreach(testname ${tests})
@@ -170,6 +176,12 @@ if(XRT_FEATURE_OPENXR)
 		tests_oxr_client_device PRIVATE st_oxr xrt-interfaces xrt-external-openxr
 		)
 endif()
+if(TARGET tests_oxr_presence)
+	target_link_libraries(
+		tests_oxr_presence PRIVATE st_oxr base xrt-interfaces xrt-external-openxr
+		)
+	set_tests_properties(tests_oxr_presence PROPERTIES TIMEOUT 60)
+endif()
 if(_have_opengl_test)
 	target_link_libraries(
 		tests_comp_client_opengl PRIVATE comp_client comp_mock aux_ogl SDL2::SDL2
@@ -226,4 +238,8 @@ if(TARGET ipc_server)
 		)
 	target_link_libraries(tests_ipc_thread_shutdown PRIVATE ipc_shared aux_os base)
 	set_tests_properties(tests_ipc_thread_shutdown PROPERTIES TIMEOUT 10)
+
+	target_sources(tests_ipc_presence PRIVATE ../src/xrt/ipc/server/ipc_server_presence.c)
+	target_link_libraries(tests_ipc_presence PRIVATE ipc_shared aux_os)
+	set_tests_properties(tests_ipc_presence PROPERTIES TIMEOUT 120)
 endif()

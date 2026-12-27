@@ -785,6 +785,22 @@ struct xrt_device
 	xrt_result_t (*set_brightness)(struct xrt_device *xdev, float brightness, bool relative);
 
 	/*!
+	 * @brief Get whether the user is wearing the device, without waiting for it.
+	 *
+	 * Optional, may be NULL: call @ref u_device_get_presence, that falls back to
+	 * the @ref XRT_INPUT_GENERIC_HEAD_DETECT input, which is all that drivers
+	 * need to provide. Implemented by devices for which updating the inputs is
+	 * expensive, like those of an IPC client, as this is called on every event
+	 * poll. The state may be some tens of milliseconds old.
+	 *
+	 * Only call it if @ref xrt_device_supported::presence is set.
+	 *
+	 * @param[in] xdev          The device.
+	 * @param[out] out_presence Whether the user is present.
+	 */
+	xrt_result_t (*get_presence)(struct xrt_device *xdev, bool *out_presence);
+
+	/*!
 	 * @brief Gets the compositor info for a device for the given mode.
 	 *
 	 * This function should never block, and never wait on congested locks.

@@ -576,6 +576,44 @@ u_device_get_visibility_mask(struct xrt_device *xdev,
 
 /*
  *
+ * User presence.
+ *
+ */
+
+xrt_result_t
+u_device_get_presence_from_inputs(struct xrt_device *xdev, bool *out_presence)
+{
+	for (size_t i = 0; i < xdev->input_count; i++) {
+		const struct xrt_input *input = &xdev->inputs[i];
+		if (input->name != XRT_INPUT_GENERIC_HEAD_DETECT) {
+			continue;
+		}
+
+		xrt_result_t xret = xrt_device_update_inputs(xdev);
+		if (xret != XRT_SUCCESS) {
+			return xret;
+		}
+
+		*out_presence = input->value.boolean;
+		return XRT_SUCCESS;
+	}
+
+	return XRT_ERROR_NOT_IMPLEMENTED;
+}
+
+xrt_result_t
+u_device_get_presence(struct xrt_device *xdev, bool *out_presence)
+{
+	if (xdev->get_presence != NULL) {
+		return xdev->get_presence(xdev, out_presence);
+	}
+
+	return u_device_get_presence_from_inputs(xdev, out_presence);
+}
+
+
+/*
+ *
  * No-op implementation of functions.
  *
  */

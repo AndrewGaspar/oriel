@@ -304,6 +304,25 @@ ipc_client_hmd_set_brightness(struct xrt_device *xdev, float brightness, bool re
 	return xret;
 }
 
+static xrt_result_t
+ipc_client_hmd_get_presence(struct xrt_device *xdev, bool *out_presence)
+{
+	ipc_client_hmd_t *ich = ipc_client_hmd(xdev);
+	struct ipc_shared_memory *ism = ich->ipc_c->ism;
+
+	// The service only publishes the presence of the head role.
+	if (ism->roles.head >= 0 && (uint32_t)ism->roles.head == ich->device_id) {
+		const int32_t word = xrt_atomic_s32_load(&ism->presence);
+
+		if ((word & IPC_PRESENCE_VALID) != 0) {
+			*out_presence = (word & IPC_PRESENCE_PRESENT) != 0;
+			return XRT_SUCCESS;
+		}
+	}
+
+	return u_device_get_presence_from_inputs(xdev, out_presence);
+}
+
 /*!
  * @public @memberof ipc_client_hmd
  */
@@ -334,6 +353,7 @@ ipc_client_hmd_create(struct ipc_connection *ipc_c,
 	ich->base.get_visibility_mask = ipc_client_hmd_get_visibility_mask;
 	ich->base.get_brightness = ipc_client_hmd_get_brightness;
 	ich->base.set_brightness = ipc_client_hmd_set_brightness;
+	ich->base.get_presence = ipc_client_hmd_get_presence;
 
 	// Setup blend-modes.
 	ich->base.hmd->blend_mode_count = ipc_c->ism->hmd.blend_mode_count;

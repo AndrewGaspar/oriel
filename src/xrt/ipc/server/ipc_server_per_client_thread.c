@@ -94,6 +94,9 @@ handle_exit_on_disconnect(struct ipc_server *s)
 static void
 common_shutdown(volatile struct ipc_client_state *ics)
 {
+	// Before the shared memory goes away.
+	ipc_server_presence_remove_client(&ics->server->presence, ics->server_thread_index);
+
 	/*
 	 * Remove the thread from the server.
 	 */
