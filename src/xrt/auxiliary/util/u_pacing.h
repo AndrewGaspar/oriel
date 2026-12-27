@@ -750,6 +750,43 @@ xrt_result_t
 u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pacing_compositor **out_upc);
 
 /*!
+ * Creates a compositor pacing helper for a window on a desktop, whose compositor reports when it has shown a picture.
+ *
+ * It aims every picture at one refresh of the screen and hands it over a little before that. There are never more
+ * pictures than one per @p min_frame_period_ns, but always a whole number of refreshes per picture so that each is
+ * shown for the same time: a limit of 60 per second becomes 60 on a screen with 60 or 120 Hz, and 55 at 165 Hz.
+ * Without reports (the window is hidden) it goes on at the last known rate.
+ *
+ * Feed it with @ref u_pc_screen_presented.
+ *
+ * @param[in]  min_frame_period_ns The shortest time between two pictures.
+ * @param[in]  comp_time_ns        How long the compositor needs from waking up to having the picture finished.
+ * @param[in]  margin_ns           How long before a refresh to have the picture finished.
+ * @param[out] out_upc             The pointer to populate with the created compositor pacing helper.
+ *
+ * @ingroup aux_pacing
+ * @see u_pacing_compositor
+ */
+xrt_result_t
+u_pc_screen_create(int64_t min_frame_period_ns,
+                   int64_t comp_time_ns,
+                   int64_t margin_ns,
+                   struct u_pacing_compositor **out_upc);
+
+/*!
+ * Tell a pacer that was created with @ref u_pc_screen_create about a picture that was shown.
+ *
+ * @param[in] upc          The compositor pacing helper.
+ * @param[in] frame_id     The frame ID that the picture was made for.
+ * @param[in] presented_ns When the screen started to show the picture.
+ * @param[in] refresh_ns   The time between two refreshes, zero if there is no fixed one or it isn't known.
+ *
+ * @ingroup aux_pacing
+ */
+void
+u_pc_screen_presented(struct u_pacing_compositor *upc, int64_t frame_id, int64_t presented_ns, int64_t refresh_ns);
+
+/*!
  * Creates a new application pacing factory helper.
  *
  * @ingroup aux_pacing
