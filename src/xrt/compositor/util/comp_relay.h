@@ -59,11 +59,12 @@ struct comp_relay_images
  *
  * @param comp_vk   The compositor's device, its instance is used and has to live longer.
  * @param gpu_index The apps' GPU.
+ * @param any_queue Make do with a queue that isn't only for copying, so that tests can run on any GPU.
  *
  * @public @memberof comp_relay
  */
 struct comp_relay *
-comp_relay_create(struct vk_bundle *comp_vk, int gpu_index);
+comp_relay_create(struct vk_bundle *comp_vk, int gpu_index, bool any_queue);
 
 /*!
  * All images have to be destroyed before.

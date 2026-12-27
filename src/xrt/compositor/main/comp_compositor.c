@@ -834,8 +834,8 @@ compositor_init_vulkan(struct comp_compositor *c)
 	c->settings.client_gpu_deviceLUID_valid = vk_res.client_gpu_deviceLUID_valid;
 
 	if (c->settings.relay_client_images && c->settings.client_gpu_index >= 0 &&
-	    c->settings.client_gpu_index != c->settings.selected_gpu_index) {
-		c->base.cscs.relay = comp_relay_create(vk, c->settings.client_gpu_index);
+	    (c->settings.client_gpu_index != c->settings.selected_gpu_index || c->settings.relay_always)) {
+		c->base.cscs.relay = comp_relay_create(vk, c->settings.client_gpu_index, c->settings.relay_always);
 	}
 
 	// Tie the lifetimes of swapchains to Vulkan.

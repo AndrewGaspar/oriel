@@ -11,6 +11,8 @@
 #include "util/u_debug.h"
 #include "comp_settings.h"
 
+#include <string.h>
+
 #ifdef XRT_OS_ANDROID
 #define USE_COMPUTE_DEFAULT false
 #else
@@ -189,7 +191,9 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 	}
 
 	const char *relay = debug_get_option_client_gpu_relay();
-	s->relay_client_images = relay != NULL ? debug_string_to_bool(relay) : xdev->hmd->fixed_screen.active;
+	s->relay_always = relay != NULL && strcmp(relay, "always") == 0;
+	s->relay_client_images =
+	    s->relay_always || (relay != NULL ? debug_string_to_bool(relay) : xdev->hmd->fixed_screen.active);
 
 	s->nvidia_display = debug_get_option_nvidia_display();
 	if (debug_get_bool_option_force_nvidia()) {

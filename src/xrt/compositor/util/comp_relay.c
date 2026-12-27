@@ -74,7 +74,7 @@ has_extensions(struct vk_bundle *comp_vk, VkPhysicalDevice phys)
 
 //! A family that can copy and nothing else, those are the units that work beside the graphics queue.
 static bool
-find_transfer_family(struct vk_bundle *comp_vk, VkPhysicalDevice phys, uint32_t *out_family)
+find_transfer_family(struct vk_bundle *comp_vk, VkPhysicalDevice phys, bool any_queue, uint32_t *out_family)
 {
 	VkQueueFamilyProperties props[32];
 	uint32_t count = ARRAY_SIZE(props);
@@ -88,7 +88,9 @@ find_transfer_family(struct vk_bundle *comp_vk, VkPhysicalDevice phys, uint32_t 
 		}
 	}
 
-	return false;
+	// The first one is for graphics everywhere, which can also copy.
+	*out_family = 0;
+	return any_queue;
 }
 
 static VkResult
@@ -118,7 +120,7 @@ create_device(struct vk_bundle *comp_vk, VkPhysicalDevice phys, uint32_t family,
 }
 
 struct comp_relay *
-comp_relay_create(struct vk_bundle *comp_vk, int gpu_index)
+comp_relay_create(struct vk_bundle *comp_vk, int gpu_index, bool any_queue)
 {
 	VkPhysicalDevice *all = NULL;
 	uint32_t count = 0;
@@ -131,7 +133,7 @@ comp_relay_create(struct vk_bundle *comp_vk, int gpu_index)
 	free(all);
 
 	uint32_t family = 0;
-	if (!has_extensions(comp_vk, phys) || !find_transfer_family(comp_vk, phys, &family)) {
+	if (!has_extensions(comp_vk, phys) || !find_transfer_family(comp_vk, phys, any_queue, &family)) {
 		VK_WARN(comp_vk, "The apps' GPU can't copy beside its other work, apps render into our memory instead");
 		return NULL;
 	}
