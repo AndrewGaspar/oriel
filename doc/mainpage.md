@@ -77,6 +77,7 @@ modules.
 * @ref howto-remote-driver
 * @ref tracing
 * @ref metrics
+* @ref screen3d
 
 ## Source layout
 

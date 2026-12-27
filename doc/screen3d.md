@@ -1,0 +1,164 @@
+# 3D screens {#screen3d}
+
+<!--
+Copyright 2026, Oriel contributors
+SPDX-License-Identifier: BSL-1.0
+-->
+
+The `screen3d` driver makes a glasses-free 3D monitor an OpenXR device. The app
+draws two pictures, as it does for a headset. The compositor puts them next to
+each other in an ordinary window, and the desktop shows the left half to the left
+eye and the right half to the right one. The driver never talks to the monitor,
+its lens or its camera: that is the desktop's and the eye tracker's job.
+
+It is made for HypXRland, which shows a window with the `stereo:sbs` tag in 3D,
+and for the Samsung Odyssey 3D G90XF.
+
+## Building
+
+The driver is off by default, and the other builds of Oriel do not change with
+it. It needs a socket of its own. HypXRland and others take Monado's
+`monado_comp_ipc` for a headset that is there, so CMake refuses that name:
+
+```sh
+cmake -B build -DXRT_BUILD_DRIVER_SCREEN3D=ON \
+  -DXRT_IPC_MSG_SOCK_FILENAME=oriel_screen3d_ipc \
+  -DXRT_IPC_SERVICE_PID_FILENAME=oriel_screen3d.pid \
+  -DXRT_OXR_RUNTIME_SUFFIX=oriel_screen3d
+```
+
+Turn off the drivers for real devices too. This service has no use for them, and
+it would look for USB devices when it starts.
+
+## Running
+
+```sh
+SCREEN3D_ENABLE=1 XRT_COMPOSITOR_GPU=renderD129 XRT_COMPOSITOR_CLIENT_GPU=renderD128 \
+  build/src/xrt/targets/service/monado-service
+XR_RUNTIME_JSON=build/openxr_oriel_screen3d-dev.json some-app
+```
+
+The window needs a rule in HypXRland. Without any `stereo` rule the tag is
+ignored. This is for a 3840x2160 monitor at scale 1.5:
+
+```lua
+hl.window_rule({ match = { class = '^oriel-screen3d$' }, monitor = 'DP-1', stereo = 'auto', depth = 0,
+                 float = true, pin = true, size = { 2560, 1440 }, move = { 0, 0 }, no_focus = true, no_anim = true, border_size = 0 })
+```
+
+Do not make it fullscreen: with `no_focus` a fullscreen window swallows the
+clicks. The window has an empty input region, so while it floats, the mouse and
+the keyboard go to the game below.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SCREEN3D_ENABLE` | off | Use this driver. |
+| `SCREEN3D_SIZE_MM` | `597x336` | Size of the glass. |
+| `SCREEN3D_VIEW_PX` | `1920x2160` | Recommended size per eye. The picture is twice as wide. |
+| `SCREEN3D_MAX_FPS` | 60 | Pictures per second at most. |
+| `SCREEN3D_VIEWER_MM` | 600 | Distance of the nominal viewer. |
+| `SCREEN3D_FOV_DEG` | 36 | Vertical field of view of an app, for the nominal viewer. |
+| `SCREEN3D_DISTANCE_MM` | 2000 | Distance in the app's world at which things are on the glass. |
+| `SCREEN3D_PHYSICAL` | off | The app's world is the real one: replaces the two above. |
+| `SCREEN3D_PARALLAX` | 1 | How much of the viewer's movement the app sees. |
+| `SCREEN3D_IPD_FACTOR` | 1 | How much of the distance between the eyes the app sees. |
+| `SCREEN3D_EYES` | `$XDG_RUNTIME_DIR/hypxr-eyes` | The page with the viewer's eyes. |
+| `SCREEN3D_APP_ID`, `SCREEN3D_TAG` | `oriel-screen3d`, `stereo:sbs` | The window's. |
+| `SCREEN3D_COMP_TIME_MS`, `SCREEN3D_MARGIN_MS` | 6, 4 | Time to draw the window, and to spare before the screen takes it. |
+| `SCREEN3D_FRAME_LOG` | none | Write a line of CSV per frame of the window: number, time stamp of the app's picture, when handed over, when shown (0: never), refresh period; nanoseconds. A new time stamp is a new picture. |
+| `XRT_COMPOSITOR_GPU` | first | GPU that draws the window, a DRM node or device UUID. Is not specific to this driver. |
+| `XRT_COMPOSITOR_CLIENT_GPU` | same | GPU that apps are told to use. |
+
+## Views
+
+The app gets a camera that it can do something with, not the real screen, which is
+a very narrow view for a game. A window with a 36 degree field of view hangs 2 m
+in front of the origin of LOCAL space. A viewer at the nominal place looks from
+the origin. When the viewer moves, the eyes move by the same distance, and the
+fields of view change so that the window stays where it is. So each view always
+covers exactly the screen. LOCAL space does not depend on where the viewer was
+when the app started.
+
+- The orientation of a view is always identity, and valid, but never tracked: the
+  tracker does not know which way the viewer looks.
+- The position is tracked as long as the tracker sees the viewer. After that it is
+  still valid and stays where it was. Before a viewer was ever seen it is the
+  nominal one.
+- Reprojection is off. It would slide the picture over the glass.
+
+`XR_ORIELX_fixed_screen` tells an app the rest, see the header of that name: where
+the glass is in the app's world and how large, how large it really is, which
+pixels show the picture, and if the viewer is seen. It is one structure chained to
+`XrViewState` and has no functions, because Proton's OpenXR bridge passes on
+unknown structures but not unknown functions.
+
+`XR_DXR_view_rig` of DisplayXR has the same in its `XrViewDisplayRawDXR`, and its
+header (Apache-2.0) could be used here. But an app that sees that name may also
+ask for its display and camera rigs, which replace the views per call, and a
+runtime that offers the extension has to implement them. That can be added when an
+app wants it.
+
+## Where the eyes come from
+
+`s3d_eye_source` is the interface, with one implementation: a page of shared
+memory that HypXRland's `hypxr-eyes` writes, with the positions of both eyes for
+times a little ahead. Between two samples the driver interpolates. Beyond the
+newest it holds, for the tracker has already predicted as far as it can.
+
+The planned second source is HypXRland's protocol `hypxr_viewpoint_v1`. It gives
+the viewer's position relative to the monitor that a window is on, also when that
+monitor hangs in XR. The screen of this driver would then be whichever monitor the
+window is on, and `s3d_view_setup::size_m` would come with the eyes.
+
+## Timing
+
+- The pacer (@ref u_pc_screen_create) shows a new picture every whole number of
+  refreshes, as often as `SCREEN3D_MAX_FPS` allows: 60 per second at 60 and 120 Hz,
+  55 at 165 Hz. `xrWaitFrame` runs at that rate. The pacer learns from the reports
+  of the desktop when the screen takes a frame and when it shows it.
+- The window's frames never wait for an app. When a picture is not done in time, on
+  the CPU or the GPU, the last complete one is shown again, always both eyes from
+  the same picture.
+- The desktop draws the 3D picture anew whenever the viewer moves. A window's frame
+  that arrives around that time is shown at once or one refresh later, and then two
+  can fall together at 60 Hz, where each refresh gets one. `SCREEN3D_MARGIN_MS` moves
+  the hand-over away from it. If `SCREEN3D_FRAME_LOG` has frames that were never
+  shown, change it by 2 at a time.
+- Nor do they wait for the desktop. If the window is hidden, or the desktop is gone,
+  frames are dropped, and the window opens again when it can.
+
+## Two GPUs
+
+With the game on another GPU than the window, the images are linear dma-bufs of the
+window's GPU and the app draws right into them. Such an image can have only one
+array layer. Two swapchains, or one with both eyes next to each other, are fine;
+multiview is not.
+
+## Quad layers and Proton
+
+Proton's OpenXR bridge copies the layers of `xrEndFrame` with room for the type of
+the *first* one. Quad layers behind a projection layer then overwrite each other,
+and arrive with wrong poses or not at all. An app can go around that by putting a
+quad layer first, anywhere under an opaque projection layer. This was seen with
+GE-Proton11-12.
+
+## Tests
+
+`tests_screen3d` has the views, the flags and the page with the eyes,
+`tests_pacing_screen` the pacer, and `tests_comp_multi_repeat` that a late app does
+not hold up the output. All run with `ctest` and need no GPU.
+
+`tests/screen3d` tests the whole path: a D3D11 or D3D12 game under Proton, this
+service, and HypXRland with a simulated 3D monitor. They run in a container
+without a network or a display, never in the desktop you are using. The header of
+`container.sh` lists what it needs. Then:
+
+```sh
+tests/screen3d/build-sample.sh
+tests/screen3d/container.sh python3 test_screen3d.py          # all
+tests/screen3d/container.sh python3 test_screen3d.py views    # one, see the test_ functions
+S3D_GAME_GPU=nvidia tests/screen3d/container.sh python3 test_screen3d.py views load
+```
+
+`pace`, `late` and `load` measure time and `moving` is sensitive to it: run them
+when the machine has nothing else to do.

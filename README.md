@@ -17,7 +17,10 @@ What Oriel adds:
   `src/xrt/targets/cli`).
 * Vulkan applications that render on another GPU than the compositor. Images are shared as
   linear dma-bufs. Set `XRT_COMPOSITOR_CLIENT_GPU` for the service to a DRM node such as
-  `renderD128`, or to a device UUID, to tell applications which GPU to use.
+  `renderD128`, or to a device UUID, to tell applications which GPU to use, and
+  `XRT_COMPOSITOR_GPU` likewise to choose the compositor's own.
+* Glasses-free 3D monitors as OpenXR devices, off by default (`XRT_BUILD_DRIVER_SCREEN3D`,
+  [doc/screen3d.md](doc/screen3d.md)).
 * Real-time thread priority and high Vulkan queue priority are opt-in and bounded
   (`XRT_COMPOSITOR_THREAD_REALTIME`, `XRT_COMPOSITOR_THREAD_RT_PRIORITY`,
   `XRT_COMPOSITOR_VK_GLOBAL_PRIORITY`), and clients time out when the service hangs.
