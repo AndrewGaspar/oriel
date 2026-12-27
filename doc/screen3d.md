@@ -65,7 +65,7 @@ the keyboard go to the game below.
 | `SCREEN3D_EYES` | `$XDG_RUNTIME_DIR/hypxr-eyes` | The page with the viewer's eyes. |
 | `SCREEN3D_APP_ID`, `SCREEN3D_TAG` | `oriel-screen3d`, `stereo:sbs` | The window's. |
 | `SCREEN3D_COMP_TIME_MS`, `SCREEN3D_MARGIN_MS` | 6, 4 | Time to draw the window, and to spare before the screen takes it. |
-| `SCREEN3D_FRAME_LOG` | none | Write a line of CSV per frame of the window: number, time stamp of the app's picture, when handed over, when shown (0: never), refresh period; nanoseconds. A new time stamp is a new picture. |
+| `SCREEN3D_FRAME_LOG` | none | Write a line of CSV per frame of the window: number, time stamp of the app's picture, when handed over, when shown (0: never), refresh period; nanoseconds. A new time stamp is a new picture. Keep it in memory, say in `$XDG_RUNTIME_DIR`: the window waits for each write, and a disk that is busy with something else has held it up for a second. |
 | `XRT_COMPOSITOR_GPU` | first | GPU that draws the window, a DRM node or device UUID. Is not specific to this driver. |
 | `XRT_COMPOSITOR_CLIENT_GPU` | same | GPU that apps are told to use. |
 | `XRT_COMPOSITOR_CLIENT_GPU_RELAY` | on for a screen | Copy the images of apps on another GPU there, see "Two GPUs". |
@@ -119,9 +119,12 @@ window is on, and `s3d_view_setup::size_m` would come with the eyes.
   longer than that from start to end, as long as they can overlap
   (@ref u_pa_factory_create_full_rate). The pacer learns from the reports
   of the desktop when the screen takes a frame and when it shows it.
-- After a slow frame, `xrWaitFrame` predicts up to a period further ahead for some
-  ten frames. On a busy machine that has made the views of a moving viewer miss the
-  viewer's real path by 0.0002 to 0.001 in that time, where 0.000002 is normal.
+- A desktop that was held up may go on with its refreshes at another phase. The pacer
+  jumps there after three reports that agree. Until then it may predict wrongly.
+- The page with the eyes only reaches so far ahead, 40 ms with `hypxr-eyes` as it is.
+  For a picture that is shown later than that the driver uses the newest eyes there
+  are, so the views of a moving viewer lag. A game that needs more than about 30 ms
+  from `xrWaitFrame` to the screen gets there. A tracker with a longer horizon helps.
 - The window's frames never wait for an app. When a picture is not done in time, on
   the CPU or the GPU, the last complete one is shown again, always both eyes from
   the same picture.
@@ -200,8 +203,14 @@ S3D_GAME_GPU=nvidia tests/screen3d/container.sh python3 test_screen3d.py views l
 `load` draws a shader in the game that takes 9.7 ms of its GPU per frame and needs 55
 new pictures per second. The shader runs before the eyes are drawn, as a game's own
 picture would. `sessions` and `launches` also fail if the game loses its device.
+`deaths` kills apps, and takes their device away, at each stage of their life, and
+compares the service's open files and memory before and after. `destroy` has an app
+that quits while its GPU is busy, stuck or gone, and one with a failed submit. Both use
+`vk_client.cpp`, which needs neither Proton nor a real fault of the GPU.
 `copy_beside_game.py` runs `copy_priority.cpp` beside a game,
 to see whether a queue with a higher priority gets a copy past it.
 
 `pace`, `late` and `load` measure time and `moving` is sensitive to it: run them
-when the machine has nothing else to do.
+when the machine has nothing else to do. The logs of a run stay in memory and are only
+kept if it fails, or with `S3D_KEEP=1`. `S3D_LOGS_ON_DISK=1` writes them to the disk
+right away, which then is part of what is measured.
