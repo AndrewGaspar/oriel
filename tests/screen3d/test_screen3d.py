@@ -98,15 +98,16 @@ def marker_error(found, view):
 
 def test_moving():
     at, amplitude, period = (0, 0.12, 0.65), 0.1, 4
-    for api, layout in (("d3d11", "sbs"), ("d3d12", "two")):
-        name = f"{api}, {layout}"
+    # The last one has its pictures shown later than the tracker predicts by default, and a tracker that predicts further.
+    for api, layout, late, horizon in (("d3d11", "sbs", 0, 40), ("d3d12", "two", 0, 40), ("d3d11", "sbs", 30, 100)):
+        name = f"{api}, {layout}" + (f", {late} ms later" if late else "")
         print(f"moving: {name}")
         with Rig() as n:
-            n.service()
-            n.eyes("--source", "sway", "--amplitude", f"{amplitude},0,0", "--period", str(period), "--at", ",".join(map(str, at)))
+            n.service(**({"SCREEN3D_COMP_TIME_MS": 6 + late} if late else {}))
+            n.eyes("--horizon", str(horizon), "--source", "sway", "--amplitude", f"{amplitude},0,0", "--period", str(period), "--at", ",".join(map(str, at)))
             s = n.game(MOD_API=api, MOD_LAYOUT=layout, MOD_FRAMES=1)
             settle(n, 2)
-            pictures = [find_markers(look(n, n.logs / f"moving-{api}-{i}.png", FULL)) for i in range(8)]
+            pictures = [find_markers(look(n, n.logs / f"moving-{api}-{late}-{i}.png", FULL)) for i in range(8)]
             time.sleep(0.5)
             told = views_and_times(s)[60:]
             # The app's clock starts when the service does: one unknown offset for the whole run.
@@ -126,6 +127,8 @@ def test_moving():
                 off = [i for i, f in enumerate(told) if error(best, f) >= 1e-5]
                 print(f"      {len(off)} frames are off:", *[f"#{i} at {(told[i][0] - t0) / 1e9:.3f} s by {error(best, told[i]):.1e}" for i in off[:12]])
             errors = [min(marker_error(p, v) for _, v in told) for p in pictures]
+            leads = [(f["display"] - f["woke"]) / 1e6 for f in rig.session_frames(n.metrics) if f.get("display") and f.get("woke")][60:]
+            print("      from xrWaitFrame's return to the time it predicts, ms:", percentiles(leads))
             check(f"{name}, moving viewer: both eyes' pixels belong to one frame's views", max(errors) <= 4, f"at most {max(errors):.1f} px off in {len(pictures)} pictures")
             s.close()
 
