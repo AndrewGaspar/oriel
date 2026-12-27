@@ -110,6 +110,16 @@ struct client_vk_compositor
 	struct vk_cmd_pool pool;
 
 	/*!
+	 * The GPU didn't get done with a barrier in a long time. Nobody waits that
+	 * long again until it does, or an app with many swapchains would appear to
+	 * hang when it quits.
+	 */
+	bool gpu_stuck;
+
+	//! Something that the GPU may still use was not destroyed, it goes with the app's device.
+	bool leaked;
+
+	/*!
 	 * Does this client render on a different device than the compositor?
 	 *
 	 * Decided once, from the two deviceUUIDs, at creation time. Drives both

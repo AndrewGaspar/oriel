@@ -75,6 +75,17 @@ to_native_compositor(struct xrt_compositor *xc)
  *
  */
 
+static VkResult
+wait_for_fences(struct client_vk_compositor *c, uint32_t count, const VkFence *fences)
+{
+	struct vk_bundle *vk = &c->vk;
+
+	VkResult ret = vk->vkWaitForFences(vk->device, count, fences, VK_TRUE, c->gpu_stuck ? 0 : BARRIER_TIMEOUT_NS);
+	c->gpu_stuck = ret == VK_TIMEOUT;
+
+	return ret;
+}
+
 static xrt_result_t
 submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer, VkFence *fence)
 {
@@ -96,7 +107,7 @@ submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer,
 		}
 	} else {
 		// The image has been around since then, so this doesn't wait in practice.
-		ret = vk->vkWaitForFences(vk->device, 1, fence, VK_TRUE, BARRIER_TIMEOUT_NS);
+		ret = wait_for_fences(c, 1, fence);
 		if (ret == VK_SUCCESS) {
 			ret = vk->vkResetFences(vk->device, 1, fence);
 		}
@@ -308,8 +319,10 @@ submit_fallback(struct client_vk_compositor *c, xrt_result_t *out_xret)
  *
  * Fences and not vkQueueWaitIdle: the queue belongs to the app, and nothing
  * says that it is externally synchronized in xrDestroySwapchain.
+ *
+ * @return False if the GPU may still use them. If the device is lost it doesn't.
  */
-static void
+static bool
 wait_for_barriers(struct client_vk_swapchain *sc)
 {
 	struct vk_bundle *vk = &sc->c->vk;
@@ -327,9 +340,12 @@ wait_for_barriers(struct client_vk_swapchain *sc)
 
 	if (count > 0) {
 		int64_t before_ns = os_monotonic_get_ns();
-		VkResult ret = vk->vkWaitForFences(vk->device, count, fences, VK_TRUE, BARRIER_TIMEOUT_NS);
+		VkResult ret = wait_for_fences(sc->c, count, fences);
 		if (ret != VK_SUCCESS) {
 			VK_WARN(vk, "The GPU isn't done with a swapchain that is destroyed: %s", vk_result_string(ret));
+		}
+		if (ret == VK_TIMEOUT) {
+			return false;
 		}
 		VK_DEBUG(vk, "Waited %.2f ms for the GPU before destroying a swapchain",
 		         time_ns_to_ms_f(os_monotonic_get_ns() - before_ns));
@@ -338,6 +354,8 @@ wait_for_barriers(struct client_vk_swapchain *sc)
 	for (uint32_t i = 0; i < count; i++) {
 		vk->vkDestroyFence(vk->device, fences[i], NULL);
 	}
+
+	return true;
 }
 
 static void
@@ -349,7 +367,12 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 	struct client_vk_compositor *c = sc->c;
 	struct vk_bundle *vk = &c->vk;
 
-	wait_for_barriers(sc);
+	if (!wait_for_barriers(sc)) {
+		c->leaked = true;
+		xrt_swapchain_native_reference(&sc->xscn, NULL);
+		free(sc);
+		return;
+	}
 
 	vk_cmd_pool_lock(&c->pool);
 	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
@@ -493,8 +516,10 @@ client_vk_compositor_destroy(struct xrt_compositor *xc)
 	}
 	xrt_compositor_semaphore_reference(&c->sync.xcsem, NULL);
 
-	// Now safe to free the pool.
-	vk_cmd_pool_destroy(vk, &c->pool);
+	// Now safe to free the pool, unless the GPU is stuck in one of its command buffers.
+	if (!c->leaked) {
+		vk_cmd_pool_destroy(vk, &c->pool);
+	}
 
 	vk_deinit_mutex(vk);
 
