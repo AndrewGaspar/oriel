@@ -95,9 +95,7 @@ class Rig(nested.Nested):
             f.unlink(missing_ok=True)
         gpu = {"XRT_COMPOSITOR_GPU": os.path.basename(nested.RENDER_NODE)}
         if NVIDIA:
-            # NVIDIA's Vulkan driver doesn't load if EGL may only use Mesa and there is no X display.
-            egl = ":".join(str(f) for d in ("/etc/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d") for f in sorted(pathlib.Path(d).glob("*.json")))
-            gpu |= {"XRT_COMPOSITOR_CLIENT_GPU": NVIDIA_NODE, "VK_LOADER_DRIVERS_SELECT": "*radeon*,*nvidia*", "__EGL_VENDOR_LIBRARY_FILENAMES": egl}
+            gpu |= {"XRT_COMPOSITOR_CLIENT_GPU": NVIDIA_NODE, "VK_LOADER_DRIVERS_SELECT": "*radeon*,*nvidia*", **all_egl()}
         proc = self.spawn(f"service{self.services}", [SERVICE], {
             "SCREEN3D_ENABLE": "1", "SCREEN3D_FRAME_LOG": self.frames, "XRT_METRICS_FILE": self.metrics, "XRT_METRICS_EARLY_FLUSH": "1",
             "XRT_NO_STDIN": "1", "XRT_COMPOSITOR_LOG": "info", "SCREEN3D_LOG": "info",
@@ -124,6 +122,12 @@ class Rig(nested.Nested):
         """The output's frames: number, picture, committed, presented, refresh."""
         with open(self.frames) as f:
             return [[int(v) for v in line] for line in csv.reader(f) if len(line) == 5 and line[0].isdigit() and line[4]]
+
+
+def all_egl():
+    """NVIDIA's Vulkan driver doesn't load if EGL may only use Mesa and there is no X display."""
+    files = [str(f) for d in ("/etc/glvnd/egl_vendor.d", "/usr/share/glvnd/egl_vendor.d") for f in sorted(pathlib.Path(d).glob("*.json"))]
+    return {"__EGL_VENDOR_LIBRARY_FILENAMES": ":".join(files)}
 
 
 def session_frames(path):

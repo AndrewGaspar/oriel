@@ -295,7 +295,9 @@ def test_sessions():
     with Rig() as n:
         service = n.service()
         n.eyes("--at", "0,0.12,0.65")
-        vk_client(n, "frames", 30)  # what it makes once is there
+        # What the service makes once, with the first app that draws, is there after this.
+        code, said = vk_client(n, "frames", 30)
+        check("sessions: the app before the first measurement drew", code == 0 and ["end"] in said, f"exit {code}, {said[-1:]}")
         first = at_rest(n, service)
         # With work for the GPU, so that the swapchains are destroyed while it still draws.
         s = n.game(MOD_SESSIONS=count, MOD_LOAD=600, OXR_VULKAN_LOG="debug")
@@ -330,7 +332,7 @@ def vk_client(n, *args, timeout=30, on_line=None, **env):
     if not exe.exists() or exe.stat().st_mtime < (HERE / "vk_client.cpp").stat().st_mtime:
         subprocess.run(["g++", "-std=c++20", "-O1", "-Wall", "-rdynamic", HERE / "vk_client.cpp", "-o", exe, "-lopenxr_loader", "-lvulkan", "-ldl"], check=True)
     with open(n.logs / "vk_client.log", "ab") as log:
-        proc = subprocess.Popen([exe, *map(str, args)], env={**n.env, **n.xr_env(), **{k: str(v) for k, v in env.items()}}, stdout=subprocess.PIPE, stderr=log, text=True, cwd=n.home)
+        proc = subprocess.Popen([exe, *map(str, args)], env={**n.env, **n.xr_env(), **(rig.all_egl() if rig.NVIDIA else {}), **{k: str(v) for k, v in env.items()}}, stdout=subprocess.PIPE, stderr=log, text=True, cwd=n.home)
     killer = threading.Timer(timeout, proc.kill)
     killer.start()
     said = []
