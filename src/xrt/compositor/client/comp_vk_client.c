@@ -15,6 +15,8 @@
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
 #include "util/u_debug.h"
+#include "util/u_time.h"
+#include "os/os_time.h"
 
 #include "comp_vk_client.h"
 #include "vk/vk_image_allocator.h"
@@ -22,6 +24,9 @@
 
 // Prefixed with OXR since the only user right now is the OpenXR state tracker.
 DEBUG_GET_ONCE_LOG_OPTION(vulkan_log, "OXR_VULKAN_LOG", U_LOGGING_INFO)
+
+//! How long to wait for the app's GPU before giving up on a barrier.
+#define BARRIER_TIMEOUT_NS (1000 * (uint64_t)U_TIME_1MS_IN_NS)
 
 /*!
  * Down-cast helper.
@@ -71,7 +76,7 @@ to_native_compositor(struct xrt_compositor *xc)
  */
 
 static xrt_result_t
-submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer)
+submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer, VkFence *fence)
 {
 	COMP_TRACE_MARKER();
 
@@ -79,10 +84,41 @@ submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer)
 	struct vk_bundle *vk = &c->vk;
 	VkResult ret;
 
-	// Note we do not submit a fence here, it's not needed.
-	ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, cmd_buffer);
+	if (*fence == VK_NULL_HANDLE) {
+		VkFenceCreateInfo fence_info = {
+		    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+		};
+		ret = vk->vkCreateFence(vk->device, &fence_info, NULL, fence);
+		if (ret != VK_SUCCESS) {
+			VK_ERROR(vk, "vkCreateFence: %s", vk_result_string(ret));
+			*fence = VK_NULL_HANDLE;
+			return XRT_ERROR_VULKAN;
+		}
+	} else {
+		// The image has been around since then, so this doesn't wait in practice.
+		ret = vk->vkWaitForFences(vk->device, 1, fence, VK_TRUE, BARRIER_TIMEOUT_NS);
+		if (ret == VK_SUCCESS) {
+			ret = vk->vkResetFences(vk->device, 1, fence);
+		}
+		if (ret != VK_SUCCESS) {
+			VK_ERROR(vk, "Waiting for the image's last barrier: %s", vk_result_string(ret));
+			return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
+		}
+	}
+
+	VkSubmitInfo submit_info = {
+	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	    .commandBufferCount = 1,
+	    .pCommandBuffers = &cmd_buffer,
+	};
+
+	// The fence is for destroying the swapchain, nobody waits for it here.
+	ret = vk_cmd_pool_submit(vk, &c->pool, 1, &submit_info, *fence);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+		VK_ERROR(vk, "vk_cmd_pool_submit: %s %u", vk_result_string(ret), ret);
+		// Nothing will ever signal it now.
+		vk->vkDestroyFence(vk->device, *fence, NULL);
+		*fence = VK_NULL_HANDLE;
 		return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 	}
 
@@ -265,6 +301,45 @@ submit_fallback(struct client_vk_compositor *c, xrt_result_t *out_xret)
  *
  */
 
+/*!
+ * Wait until the GPU is done with the images. An app that destroys a swapchain
+ * right after its last frame has work in flight, at least our own barriers, and
+ * freeing the memory under it can cost the app its device.
+ *
+ * Fences and not vkQueueWaitIdle: the queue belongs to the app, and nothing
+ * says that it is externally synchronized in xrDestroySwapchain.
+ */
+static void
+wait_for_barriers(struct client_vk_swapchain *sc)
+{
+	struct vk_bundle *vk = &sc->c->vk;
+
+	VkFence fences[2 * XRT_MAX_SWAPCHAIN_IMAGES];
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
+		if (sc->acquire_fences[i] != VK_NULL_HANDLE) {
+			fences[count++] = sc->acquire_fences[i];
+		}
+		if (sc->release_fences[i] != VK_NULL_HANDLE) {
+			fences[count++] = sc->release_fences[i];
+		}
+	}
+
+	if (count > 0) {
+		int64_t before_ns = os_monotonic_get_ns();
+		VkResult ret = vk->vkWaitForFences(vk->device, count, fences, VK_TRUE, BARRIER_TIMEOUT_NS);
+		if (ret != VK_SUCCESS) {
+			VK_WARN(vk, "The GPU isn't done with a swapchain that is destroyed: %s", vk_result_string(ret));
+		}
+		VK_DEBUG(vk, "Waited %.2f ms for the GPU before destroying a swapchain",
+		         time_ns_to_ms_f(os_monotonic_get_ns() - before_ns));
+	}
+
+	for (uint32_t i = 0; i < count; i++) {
+		vk->vkDestroyFence(vk->device, fences[i], NULL);
+	}
+}
+
 static void
 client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 {
@@ -273,6 +348,8 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 	struct client_vk_swapchain *sc = client_vk_swapchain(xsc);
 	struct client_vk_compositor *c = sc->c;
 	struct vk_bundle *vk = &c->vk;
+
+	wait_for_barriers(sc);
 
 	vk_cmd_pool_lock(&c->pool);
 	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
@@ -342,14 +419,21 @@ client_vk_swapchain_barrier_image(struct xrt_swapchain *xsc, enum xrt_barrier_di
 
 	struct client_vk_swapchain *sc = client_vk_swapchain(xsc);
 	VkCommandBuffer cmd_buffer = VK_NULL_HANDLE;
+	VkFence *fence = NULL;
 
 	switch (direction) {
-	case XRT_BARRIER_TO_APP: cmd_buffer = sc->acquire[index]; break;
-	case XRT_BARRIER_TO_COMP: cmd_buffer = sc->release[index]; break;
+	case XRT_BARRIER_TO_APP:
+		cmd_buffer = sc->acquire[index];
+		fence = &sc->acquire_fences[index];
+		break;
+	case XRT_BARRIER_TO_COMP:
+		cmd_buffer = sc->release[index];
+		fence = &sc->release_fences[index];
+		break;
 	default: assert(false);
 	}
 
-	return submit_image_barrier(sc, cmd_buffer);
+	return submit_image_barrier(sc, cmd_buffer, fence);
 }
 
 static xrt_result_t

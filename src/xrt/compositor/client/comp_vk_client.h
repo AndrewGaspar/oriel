@@ -62,6 +62,14 @@ struct client_vk_swapchain
 	// Prerecorded swapchain image ownership/layout transition barriers
 	VkCommandBuffer acquire[XRT_MAX_SWAPCHAIN_IMAGES];
 	VkCommandBuffer release[XRT_MAX_SWAPCHAIN_IMAGES];
+
+	/*!
+	 * Signaled when the last submit of the barrier above is done, and so
+	 * everything that the app submitted before it. Created at the first
+	 * submit, so a fence that isn't VK_NULL_HANDLE has been submitted.
+	 */
+	VkFence acquire_fences[XRT_MAX_SWAPCHAIN_IMAGES];
+	VkFence release_fences[XRT_MAX_SWAPCHAIN_IMAGES];
 };
 
 enum xrt_swapchain_usage_bits
