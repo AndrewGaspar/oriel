@@ -7,6 +7,7 @@
 
 #include "os/os_time.h"
 
+#include "screen3d/s3d_eye_history.h"
 #include "screen3d/s3d_eye_source.h"
 #include "screen3d/s3d_eyes_page.h"
 #include "screen3d/s3d_views.h"
@@ -20,6 +21,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/futex.h>
+#include <random>
 #include <string>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -165,6 +167,201 @@ TEST_CASE("screen3d_tracked_flags")
 
 	eyes.tracked = false;
 	CHECK((int)s3d_eyes_relation_flags(&eyes) == valid);
+}
+
+
+/*
+ *
+ * Beyond the newest sample.
+ *
+ */
+
+namespace {
+
+//! 120 samples a second.
+constexpr int64_t STEP = 8333333;
+
+constexpr double AMPLITUDE = 0.1, OMEGA = 2 * M_PI / 4;
+constexpr double MAX_SPEED = AMPLITUDE * OMEGA, MAX_ACCELERATION = MAX_SPEED * OMEGA;
+
+//! A viewer who sways, metres.
+double
+sway(int64_t t)
+{
+	return AMPLITUDE * std::sin(OMEGA * (double)t / 1e9);
+}
+
+struct History
+{
+	struct s3d_eye_history h = {};
+	int64_t beyond = 0;
+
+	void
+	push(double x, int64_t t, bool tracked = true)
+	{
+		struct s3d_eyes eyes = eyes_at((float)x, 0.1f, 0.6f);
+		eyes.time_ns = t;
+		eyes.tracked = tracked;
+		s3d_eye_history_push(&h, &eyes);
+	}
+
+	struct s3d_eyes
+	at(int64_t t)
+	{
+		struct s3d_eyes eyes = {};
+		REQUIRE(s3d_eye_history_get(&h, t, &eyes, &beyond));
+		return eyes;
+	}
+
+	double
+	x(int64_t t)
+	{
+		const struct s3d_eyes eyes = at(t);
+		return ((double)eyes.left.x + (double)eyes.right.x) / 2;
+	}
+};
+
+} // namespace
+
+TEST_CASE("screen3d_eye_history_ahead")
+{
+	History s;
+	struct s3d_eyes eyes = {};
+	CHECK_FALSE(s3d_eye_history_get(&s.h, 0, &eyes, &s.beyond));
+
+	// For more than two of its periods, at all phases of the time between two samples.
+	double worst = 0, worst_held = 0;
+	for (int i = 0; i < 1000; i++) {
+		const int64_t newest = i * STEP;
+		s.push(sway(newest), newest);
+		if (i < 2) {
+			continue;
+		}
+		for (int64_t ahead = MS / 2; ahead <= 20 * MS; ahead += MS / 2) {
+			const double error = std::fabs(s.x(newest + ahead) - sway(newest + ahead));
+			// The line through two points of a curve, seen from after them.
+			const double a = (double)ahead / 1e9, base = 2 * (double)STEP / 1e9;
+			REQUIRE(error <= MAX_ACCELERATION * a * (a + base) / 2 + 1e-6);
+			REQUIRE(s.beyond == ahead);
+			worst = std::max(worst, error);
+			worst_held = std::max(worst_held, std::fabs(sway(newest) - sway(newest + ahead)));
+		}
+	}
+	// A tenth of a millimetre and not three.
+	CHECK(worst < 0.0001);
+	CHECK(worst_held > 0.003);
+}
+
+TEST_CASE("screen3d_eye_history_bound")
+{
+	History s;
+	for (int i = 0; i <= 10; i++) {
+		s.push(0.2 * (double)(i * STEP) / 1e9, i * STEP); // 0.2 m/s
+	}
+	const int64_t newest = 10 * STEP;
+	const double x = s.x(newest);
+
+	CHECK(s.x(newest + 10 * MS) - x == Catch::Approx(0.002).margin(1e-6));
+	CHECK(s.x(newest + 20 * MS) - x == Catch::Approx(0.004).margin(1e-6));
+
+	// Then the eyes stay there, they neither go on nor jump back.
+	const struct s3d_eyes last = s.at(newest + 20 * MS);
+	for (const int64_t ahead : {21 * MS, 50 * MS, 10000 * MS}) {
+		const struct s3d_eyes eyes = s.at(newest + ahead);
+		CHECK(std::memcmp(&eyes.left, &last.left, sizeof(eyes.left)) == 0);
+		CHECK(std::memcmp(&eyes.right, &last.right, sizeof(eyes.right)) == 0);
+		CHECK(eyes.tracked);
+	}
+}
+
+TEST_CASE("screen3d_eye_history_noise")
+{
+	// A tracker is wrong by up to this much, differently in each sample.
+	constexpr double NOISE = 0.0005;
+	std::mt19937 random(1);
+	std::uniform_real_distribution<double> noise(-NOISE, NOISE);
+
+	History s;
+	double worst = 0, sum = 0;
+	int count = 0;
+	for (int i = 0; i < 1000; i++) {
+		const int64_t newest = i * STEP;
+		s.push(noise(random), newest);
+		if (i < 2) {
+			continue;
+		}
+		for (int64_t ahead = 0; ahead <= 60 * MS; ahead += 5 * MS) {
+			const double error = std::fabs(s.x(newest + ahead));
+			// Taken over two steps 20 ms are 1.2 times the distance of the samples. Over one it would be 2.4.
+			REQUIRE(error <= NOISE * (1 + 2 * 1.2) + 1e-6);
+			worst = std::max(worst, error);
+			sum += error * error;
+			count++;
+		}
+	}
+	CHECK(worst > NOISE); // It does cost something.
+	CHECK(std::sqrt(sum / count) < 1.5 * NOISE);
+}
+
+TEST_CASE("screen3d_eye_history_lost")
+{
+	History s;
+	const auto move = [](int64_t t) { return 0.2 * (double)t / 1e9; };
+	for (int i = 0; i <= 10; i++) {
+		s.push(move(i * STEP), i * STEP);
+	}
+
+	// Nobody is seen: the position is the tracker's, and doesn't go on.
+	s.push(move(10 * STEP), 11 * STEP, false);
+	CHECK(s.x(11 * STEP + 15 * MS) == Catch::Approx(move(10 * STEP)).margin(1e-7));
+	CHECK_FALSE(s.at(11 * STEP + 15 * MS).tracked);
+
+	// Found again elsewhere, that is no movement. Goes on as soon as all samples it needs are from after that.
+	s.push(0.3, 12 * STEP);
+	CHECK(s.x(12 * STEP + 15 * MS) == Catch::Approx(0.3).margin(1e-7));
+	CHECK(s.at(12 * STEP + 15 * MS).tracked);
+	s.push(0.31, 13 * STEP);
+	CHECK(s.x(13 * STEP + 15 * MS) == Catch::Approx(0.31).margin(1e-7));
+	s.push(0.32, 14 * STEP);
+	CHECK(s.x(14 * STEP + STEP) == Catch::Approx(0.33).margin(1e-6));
+}
+
+TEST_CASE("screen3d_eye_history_base")
+{
+	History s;
+
+	// One sample, and two that are too close.
+	s.push(0, 0);
+	CHECK(s.x(10 * MS) == Catch::Approx(0).margin(1e-7));
+	s.push(0.01, STEP);
+	CHECK(s.x(STEP + 10 * MS) == Catch::Approx(0.01).margin(1e-7));
+
+	// One is missing.
+	s.push(0.03, 3 * STEP);
+	CHECK(s.x(4 * STEP) == Catch::Approx(0.04).margin(1e-6));
+
+	// All are missing for too long.
+	s.push(0.1, 3 * STEP + 31 * MS);
+	CHECK(s.x(3 * STEP + 41 * MS) == Catch::Approx(0.1).margin(1e-7));
+
+	// One that corrects the newest takes its place.
+	s.push(0.2, 3 * STEP + 31 * MS);
+	CHECK(s.x(3 * STEP + 31 * MS) == Catch::Approx(0.2).margin(1e-7));
+	CHECK(s.h.count == 4);
+
+	// Who sits still does so exactly.
+	History still;
+	for (int i = 0; i < 100; i++) {
+		still.push(0.1234567, i * STEP);
+	}
+	const struct s3d_eyes there = still.at(99 * STEP);
+	int moved = 0;
+	for (int64_t t = 90 * STEP; t < 105 * STEP; t += MS / 100) {
+		const struct s3d_eyes eyes = still.at(t);
+		moved += std::memcmp(&eyes.left, &there.left, sizeof(eyes.left)) != 0 ||
+		         std::memcmp(&eyes.right, &there.right, sizeof(eyes.right)) != 0;
+	}
+	CHECK(moved == 0);
 }
 
 

@@ -6,18 +6,18 @@
  * @ingroup drv_screen3d
  */
 
-#include "math/m_vec3.h"
-
 #include "os/os_threading.h"
 #include "os/os_time.h"
 
 #include "util/u_file.h"
 #include "util/u_misc.h"
 
+#include "s3d_eye_history.h"
 #include "s3d_eye_source.h"
 #include "s3d_eyes_page.h"
 
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <linux/futex.h>
 #include <math.h>
@@ -34,9 +34,7 @@
 //! A tracker that is silent for this long has lost the viewer, whatever its last sample says.
 #define SILENT_NS (250 * U_TIME_1MS_IN_NS)
 
-//! At 120 samples a second this is a quarter of a second, much more than the distance between two views.
-#define SAMPLE_COUNT 32
-
+#define PAGE_DEBUG(p, ...) U_LOG_IFL_D((p)->log_level, __VA_ARGS__)
 #define PAGE_INFO(p, ...) U_LOG_IFL_I((p)->log_level, __VA_ARGS__)
 #define PAGE_WARN(p, ...) U_LOG_IFL_W((p)->log_level, __VA_ARGS__)
 
@@ -53,9 +51,7 @@ struct eyes_page_source
 	//! Protects everything below, runs the thread that follows the page.
 	struct os_thread_helper oth;
 
-	//! The newest is at `(sample_count - 1) % SAMPLE_COUNT`.
-	struct s3d_eyes samples[SAMPLE_COUNT];
-	uint64_t sample_count;
+	struct s3d_eye_history history;
 
 	//! When the newest sample arrived.
 	int64_t arrived_ns;
@@ -188,19 +184,10 @@ push_sample_locked(struct eyes_page_source *src, const struct s3d_eyes_page *pag
 
 	if (src->stale) {
 		src->stale = false;
-		src->sample_count = 0;
+		U_ZERO(&src->history);
 	}
 
-	// Keep the history in order, a sample that corrects the newest one replaces it.
-	if (src->sample_count > 0) {
-		struct s3d_eyes *newest = &src->samples[(src->sample_count - 1) % SAMPLE_COUNT];
-		if (eyes.time_ns <= newest->time_ns) {
-			*newest = eyes;
-			return;
-		}
-	}
-
-	src->samples[src->sample_count++ % SAMPLE_COUNT] = eyes;
+	s3d_eye_history_push(&src->history, &eyes);
 }
 
 static void
@@ -286,66 +273,36 @@ follow_page(void *ptr)
  *
  */
 
-//! Unlike @ref m_vec3_lerp this returns exactly the same position for two equal ones: a still viewer stays still.
-static struct xrt_vec3
-between(struct xrt_vec3 from, struct xrt_vec3 to, float t)
-{
-	return m_vec3_add(from, m_vec3_mul_scalar(m_vec3_sub(to, from), t));
-}
-
-static struct s3d_eyes
-interpolate(const struct s3d_eyes *a, const struct s3d_eyes *b, int64_t at_time_ns)
-{
-	const float t = (float)((double)(at_time_ns - a->time_ns) / (double)(b->time_ns - a->time_ns));
-
-	return (struct s3d_eyes){
-	    .left = between(a->left, b->left, t),
-	    .right = between(a->right, b->right, t),
-	    .time_ns = at_time_ns,
-	    .tracked = a->tracked && b->tracked,
-	};
-}
-
 static bool
 eyes_page_get_eyes(struct s3d_eye_source *source, int64_t at_time_ns, struct s3d_eyes *out_eyes)
 {
 	struct eyes_page_source *src = (struct eyes_page_source *)source;
-	bool ret = false;
+	int64_t beyond_ns = 0;
 
 	os_thread_helper_lock(&src->oth);
 
-	if (src->sample_count > 0) {
-		// Walk back from the newest. Outside of the history take its nearest end, a tracker predicts better.
-		const uint64_t newest = src->sample_count - 1;
-		const uint64_t oldest = src->sample_count > SAMPLE_COUNT ? src->sample_count - SAMPLE_COUNT : 0;
-
-		*out_eyes = src->samples[newest % SAMPLE_COUNT];
-		for (uint64_t i = newest; at_time_ns < out_eyes->time_ns && i > oldest; i--) {
-			const struct s3d_eyes *before = &src->samples[(i - 1) % SAMPLE_COUNT];
-			if (before->time_ns <= at_time_ns) {
-				*out_eyes = interpolate(before, &src->samples[i % SAMPLE_COUNT], at_time_ns);
-				break;
-			}
-			*out_eyes = *before;
-		}
-
-		const int64_t beyond_ns = at_time_ns - src->samples[newest % SAMPLE_COUNT].time_ns;
-		if (out_eyes->tracked && src->connected && beyond_ns > U_TIME_1MS_IN_NS && !src->said_short) {
-			src->said_short = true;
-			PAGE_WARN(
-			    src,
-			    "A picture is for %.1f ms after the tracker's latest prediction. It gets the eyes of then, "
-			    "and lags if the viewer moves. The tracker should predict further ahead.",
-			    time_ns_to_ms_f(beyond_ns));
-		}
-
-		if (!src->connected || os_monotonic_get_ns() - src->arrived_ns > SILENT_NS) {
-			out_eyes->tracked = false;
-		}
-		ret = true;
+	const bool ret = s3d_eye_history_get(&src->history, at_time_ns, out_eyes, &beyond_ns);
+	if (!src->connected || os_monotonic_get_ns() - src->arrived_ns > SILENT_NS) {
+		out_eyes->tracked = false;
 	}
 
+	const bool beyond = ret && out_eyes->tracked && beyond_ns > 0;
+	const bool say_short = beyond && beyond_ns > U_TIME_1MS_IN_NS && !src->said_short;
+	src->said_short |= say_short;
+
 	os_thread_helper_unlock(&src->oth);
+
+	if (say_short) {
+		PAGE_WARN(
+		    src,
+		    "A picture is for %.1f ms after the tracker's newest prediction. For such pictures the eyes go on "
+		    "as they moved, for at most %.0f ms.",
+		    time_ns_to_ms_f(beyond_ns), time_ns_to_ms_f(S3D_EYE_HISTORY_MAX_AHEAD_NS));
+	}
+	if (beyond) {
+		// The tests read this.
+		PAGE_DEBUG(src, "Eyes at %" PRId64 " are %" PRId64 " ns beyond the newest", at_time_ns, beyond_ns);
+	}
 
 	return ret;
 }

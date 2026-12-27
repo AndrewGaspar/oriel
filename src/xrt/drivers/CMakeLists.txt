@@ -77,6 +77,8 @@ if(XRT_BUILD_DRIVER_SCREEN3D)
 		drv_screen3d STATIC
 		screen3d/s3d_device.c
 		screen3d/s3d_eye_source.h
+		screen3d/s3d_eye_history.c
+		screen3d/s3d_eye_history.h
 		screen3d/s3d_eyes_page.c
 		screen3d/s3d_eyes_page.h
 		screen3d/s3d_interface.h
