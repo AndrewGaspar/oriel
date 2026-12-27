@@ -26,6 +26,7 @@
 #include "shared/ipc_message_channel.h"
 
 #include "ipc_server_interface.h"
+#include "ipc_server_presence.h"
 
 #include <stdio.h>
 
@@ -406,6 +407,9 @@ struct ipc_server
 	struct xrt_system_compositor *xsysc;
 
 	struct ipc_shared_memory *isms[IPC_MAX_CLIENTS];
+
+	//! Publishes the user presence to @ref isms.
+	struct ipc_server_presence presence;
 
 	struct ipc_server_mainloop ml;
 

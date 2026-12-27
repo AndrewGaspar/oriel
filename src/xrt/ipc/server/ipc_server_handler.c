@@ -397,6 +397,12 @@ ipc_handle_instance_is_system_available(volatile struct ipc_client_state *ics, b
 
 cleanup:
 	os_mutex_unlock(&s->global_state.lock);
+
+	// Without the lock, this may wait for the driver.
+	if (xret == XRT_SUCCESS && *out_available) {
+		ipc_server_presence_add_client(&s->presence, ics->server_thread_index, &get_ism(ics)->presence);
+	}
+
 	return xret;
 }
 

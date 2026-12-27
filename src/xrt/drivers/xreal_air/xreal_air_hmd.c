@@ -1452,7 +1452,7 @@ xreal_air_hmd_update_inputs(struct xrt_device *xdev)
 	// User presence. Accept the raw hardware state only once it has held steady for the
 	// debounce window. A pre-existing stable state (the seeded one, or an edge far in the
 	// past) is accepted on the first read, so the session-begin snapshot is correct; a
-	// fresh flip is held until it settles. st/oxr reads this on every event poll.
+	// fresh flip is held until it settles. The service reads this all the time for its clients.
 	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
 	hmd->base.inputs[1].value.boolean =
 	    xreal_air_presence_get(&hmd->presence, now_ns, XREAL_AIR_PRESENCE_DEBOUNCE_NS);

@@ -327,6 +327,27 @@ struct ipc_shared_memory
 
 	uint64_t startup_timestamp;
 	struct xrt_plane_detector_begin_info_ext plane_begin_info_ext;
+
+	/*!
+	 * User presence of the head device, written by the service only, see
+	 * @ref ipc_server_presence. Everything is in this one word, so a reader
+	 * can not see half of an update. Zero, so without
+	 * @ref IPC_PRESENCE_VALID, until the service knows the state.
+	 */
+	xrt_atomic_s32_t presence;
+};
+
+/*!
+ * Bits of @ref ipc_shared_memory::presence.
+ *
+ * @ingroup ipc
+ */
+enum ipc_presence_bits
+{
+	//! The service keeps the word up to date.
+	IPC_PRESENCE_VALID = 1 << 0,
+	//! The user is present.
+	IPC_PRESENCE_PRESENT = 1 << 1,
 };
 
 /*!
