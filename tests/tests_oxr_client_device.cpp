@@ -3,7 +3,7 @@
 /*!
  * @file
  * @brief  Which GPU a client is pointed at, per query.
- * @author Andrew Gaspar <andrew.gaspar@outlook.com>
+ * @author Andrew Gaspar
  * @ingroup tests
  */
 
