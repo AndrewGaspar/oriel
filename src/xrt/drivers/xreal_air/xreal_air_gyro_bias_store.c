@@ -212,7 +212,7 @@ writer_thread(void *ptr)
 {
 	struct xreal_air_gyro_bias_store *s = (struct xreal_air_gyro_bias_store *)ptr;
 
-	os_thread_helper_name(&s->oth, "Xreal Air bias");
+	os_thread_name_self("Xreal Air bias");
 
 	os_thread_helper_lock(&s->oth);
 	while (os_thread_helper_is_running_locked(&s->oth)) {

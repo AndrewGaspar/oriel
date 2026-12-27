@@ -8,11 +8,16 @@
  * @ingroup drv_remote
  */
 
-#include "r_internal.h"
-
 #include "util/u_var.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
+#include "util/u_system_devices.h"
+
+#include "b_body_tracker.h"
+#include "b_hand_tracker.h"
+
+#include "r_internal.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -406,13 +411,23 @@ r_hub_system_devices_destroy(struct xrt_system_devices *xsysd)
  */
 
 xrt_result_t
-r_create_devices(uint16_t port, uint32_t view_count, struct xrt_system_devices **out_xsysd)
+r_create_devices(uint16_t port,
+                 uint32_t view_count,
+                 uint32_t w_pixels,
+                 uint32_t h_pixels,
+                 float w_meters,
+                 float h_meters,
+                 struct xrt_system_devices **out_xsysd)
 {
-	struct r_hub *r = U_TYPED_CALLOC(struct r_hub);
 	int ret;
 
-	r->base.destroy = r_hub_system_devices_destroy;
-	r->base.get_roles = r_hub_system_devices_get_roles;
+	struct r_hub *r = U_TYPED_CALLOC(struct r_hub);
+
+	u_system_devices_populate_function_pointers(&r->base, r_hub_system_devices_get_roles,
+	                                            r_hub_system_devices_destroy);
+	r->base.create_body_tracker = b_body_tracker_create;
+	r->base.create_hand_tracker = b_hand_tracker_create;
+
 	r->origin.type = XRT_TRACKING_TYPE_RGB;
 	r->origin.initial_offset = (struct xrt_pose)XRT_POSE_IDENTITY;
 	r->reset.header = R_HEADER_VALUE;
@@ -438,6 +453,10 @@ r_create_devices(uint16_t port, uint32_t view_count, struct xrt_system_devices *
 	r->gui.right = true;
 	r->port = port;
 	r->view_count = view_count;
+	r->w_pixels = w_pixels;
+	r->h_pixels = h_pixels;
+	r->w_meters = w_meters;
+	r->h_meters = h_meters;
 	r->accept_fd = -1;
 	r->rc.fd = -1;
 

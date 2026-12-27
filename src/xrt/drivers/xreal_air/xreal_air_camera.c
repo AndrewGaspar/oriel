@@ -230,7 +230,7 @@ static void *
 camera_thread(void *ptr)
 {
 	struct xreal_air_camera *cam = (struct xreal_air_camera *)ptr;
-	os_thread_helper_name(&cam->oth, "XREAL Air Camera");
+	os_thread_name_self("XREAL Air Camera");
 
 	uint64_t frames = 0;
 	uint64_t short_frames = 0;

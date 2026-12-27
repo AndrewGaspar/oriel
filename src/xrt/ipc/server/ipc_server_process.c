@@ -36,6 +36,7 @@
 #include "server/ipc_server.h"
 #include "server/ipc_server_objects.h"
 #include "server/ipc_server_interface.h"
+#include "server/ipc_server_thread_shutdown.h"
 
 #include <stdlib.h>
 #include <stdbool.h>
@@ -168,6 +169,9 @@ teardown_all(struct ipc_server *s)
 {
 	u_var_remove_root(s);
 
+	// Client threads reference the resources destroyed below; wait them out first.
+	ipc_server_stop_and_join_client_threads(s);
+
 	xrt_syscomp_destroy(&s->xsysc);
 
 	xrt_space_overseer_destroy(&s->xso);
@@ -239,7 +243,7 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 			continue;
 		}
 
-		// Populate the device.
+		// Assign a per-client slot index for IPC lookups (not xrt_device::id).
 		uint32_t device_id = 0;
 		xret = ipc_server_objects_get_xdev_id_or_add(ics, xdev, &device_id);
 		if (xret != XRT_SUCCESS) {
@@ -377,6 +381,55 @@ error:
 	return xret;
 }
 
+static void
+shutdown_clients(struct ipc_server *s)
+{
+	os_mutex_lock(&s->global_state.lock);
+	for (uint32_t i = 0; i < IPC_MAX_CLIENTS; i++) {
+		struct ipc_thread *it = &s->threads[i];
+		volatile struct ipc_client_state *ics = &it->ics;
+		if (it->state == IPC_THREAD_READY) {
+			continue;
+		}
+		if (ics->client_state.info.immediate_disconnect) {
+			// instantly disconnect clients with this flag
+			// some clients (e.g. libmonado) have no session or event polling to respond to an exit request
+			U_LOG_I("Disconnecting client (Client %d): %s", ics->client_state.id,
+			        ics->client_state.info.application_name);
+			it->state = IPC_THREAD_STOPPING;
+			continue;
+		}
+
+		if (it->state == IPC_THREAD_READY || it->state == IPC_THREAD_STOPPING || ics->xs == NULL)
+			continue;
+
+		U_LOG_I("Requesting application %s exit", ics->client_state.info.application_name);
+		xrt_result_t xret = xrt_session_request_exit(ics->xs);
+		if (xret != XRT_SUCCESS) {
+			U_LOG_E("Failed to request exit for %s!", ics->client_state.info.application_name);
+		}
+	}
+	os_mutex_unlock(&s->global_state.lock);
+
+	uint32_t connected_client_count = 0;
+	int64_t end = os_monotonic_get_ns() + (int64_t)3 * U_TIME_1S_IN_NS;
+	while (os_monotonic_get_ns() < end) {
+		os_mutex_lock(&s->global_state.lock);
+		connected_client_count = s->global_state.connected_client_count;
+		os_mutex_unlock(&s->global_state.lock);
+
+		if (connected_client_count == 0)
+			break;
+		os_nanosleep((int64_t)10 * U_TIME_1MS_IN_NS);
+	}
+
+	if (connected_client_count != 0) {
+		U_LOG_W("%" PRIx32 " clients still connected after shutdown timeout!", connected_client_count);
+	}
+
+	ipc_server_stop_and_join_client_threads(s);
+}
+
 static int
 main_loop(struct ipc_server *s)
 {
@@ -386,6 +439,8 @@ main_loop(struct ipc_server *s)
 		// Check polling.
 		ipc_server_mainloop_poll(s, &s->ml);
 	}
+
+	shutdown_clients(s);
 
 	return 0;
 }
@@ -644,6 +699,110 @@ set_client_io_blocks_locked(struct ipc_server *s, uint32_t client_id, const stru
 	return XRT_SUCCESS;
 }
 
+static xrt_result_t
+get_client_session_running_state_locked(struct ipc_server *s,
+                                        uint32_t client_id,
+                                        struct xrt_compositor_session_running_state *out_running_state)
+{
+	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
+	if (ics == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	xrt_result_t xret = xrt_syscomp_session_get_running_state(s->xsysc, ics->xc, out_running_state);
+	if (xret != XRT_SUCCESS) {
+		IPC_ERROR(s, "Failed to get session running state for client '%u', error: '%s'", client_id,
+		          u_str_xrt_result_or_null(xret));
+		return xret;
+	}
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+get_client_view_config_locked(struct ipc_server *s,
+                              uint32_t client_id,
+                              enum xrt_view_type view_type,
+                              struct xrt_view_config *out_default_view_config,
+                              struct xrt_recommended_view_config *out_recommended_view_config)
+{
+	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
+	if (ics == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	// The default view config comes from the system compositor, not from the client, so it is always available.
+	xrt_result_t xret = xrt_syscomp_get_view_config(s->xsysc, view_type, out_default_view_config);
+	if (xret != XRT_SUCCESS) {
+		IPC_ERROR(s, "Failed to get default view config for client '%u' and view type '%d', error: '%s'",
+		          client_id, view_type, u_str_xrt_result_or_null(xret));
+		return xret;
+	}
+
+	// A client without any app system has no recommendation.
+	(*out_recommended_view_config) = (struct xrt_recommended_view_config){
+	    .valid = false,
+	};
+
+	for (uint32_t i = 0; i < ARRAY_SIZE(ics->objects.xasys); i++) {
+		struct xrt_app_system *xasys = ics->objects.xasys[i];
+		if (xasys == NULL) {
+			continue;
+		}
+
+		xret = xrt_app_system_get_recommended_view_configuration( //
+		    xasys,                                                //
+		    view_type,                                            //
+		    out_recommended_view_config);
+		if (xret != XRT_SUCCESS) {
+			IPC_ERROR(
+			    s, "Failed to get recommended view config for client '%u' and view type '%d', error: '%s'",
+			    client_id, view_type, u_str_xrt_result_or_null(xret));
+			return xret;
+		}
+
+		// Only return the first system's view config
+		break;
+	}
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+set_client_recommended_view_config_locked(struct ipc_server *s,
+                                          uint32_t client_id,
+                                          enum xrt_view_type view_type,
+                                          const struct xrt_recommended_view_config *recommended_view_config)
+{
+	volatile struct ipc_client_state *ics = find_client_locked(s, client_id);
+	if (ics == NULL) {
+		return XRT_ERROR_IPC_FAILURE;
+	}
+
+	for (uint32_t i = 0; i < ARRAY_SIZE(ics->objects.xasys); i++) {
+		struct xrt_app_system *xasys = ics->objects.xasys[i];
+		if (xasys == NULL) {
+			continue;
+		}
+
+		xrt_result_t xret = xrt_app_system_set_recommended_view_configuration( //
+		    xasys,                                                             //
+		    view_type,                                                         //
+		    recommended_view_config);
+		if (xret != XRT_SUCCESS) {
+			IPC_ERROR(
+			    s, "Failed to set recommended view config for client '%u' and view type '%d', error: '%s'",
+			    client_id, view_type, u_str_xrt_result_or_null(xret));
+			return xret;
+		}
+
+		// Only set the first system's view config
+		break;
+	}
+
+	return XRT_SUCCESS;
+}
+
 static uint32_t
 allocate_id_locked(struct ipc_server *s)
 {
@@ -750,6 +909,46 @@ ipc_server_set_client_io_blocks(struct ipc_server *s, uint32_t client_id, const 
 {
 	os_mutex_lock(&s->global_state.lock);
 	xrt_result_t xret = set_client_io_blocks_locked(s, client_id, blocks);
+	os_mutex_unlock(&s->global_state.lock);
+
+	return xret;
+}
+
+xrt_result_t
+ipc_server_get_client_session_running_state(struct ipc_server *s,
+                                            uint32_t client_id,
+                                            struct xrt_compositor_session_running_state *out_running_state)
+{
+	os_mutex_lock(&s->global_state.lock);
+	xrt_result_t xret = get_client_session_running_state_locked(s, client_id, out_running_state);
+	os_mutex_unlock(&s->global_state.lock);
+
+	return xret;
+}
+
+xrt_result_t
+ipc_server_get_client_view_config(struct ipc_server *s,
+                                  uint32_t client_id,
+                                  enum xrt_view_type view_type,
+                                  struct xrt_view_config *out_default_view_config,
+                                  struct xrt_recommended_view_config *out_recommended_view_config)
+{
+	os_mutex_lock(&s->global_state.lock);
+	xrt_result_t xret = get_client_view_config_locked(s, client_id, view_type, out_default_view_config,
+	                                                  out_recommended_view_config);
+	os_mutex_unlock(&s->global_state.lock);
+
+	return xret;
+}
+
+xrt_result_t
+ipc_server_set_client_recommended_view_config(struct ipc_server *s,
+                                              uint32_t client_id,
+                                              enum xrt_view_type view_type,
+                                              const struct xrt_recommended_view_config *recommended_view_config)
+{
+	os_mutex_lock(&s->global_state.lock);
+	xrt_result_t xret = set_client_recommended_view_config_locked(s, client_id, view_type, recommended_view_config);
 	os_mutex_unlock(&s->global_state.lock);
 
 	return xret;

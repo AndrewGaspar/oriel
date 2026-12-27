@@ -86,9 +86,8 @@ rift_get_config(struct rift_hmd *hmd, struct rift_config_report *config)
 	// FIXME: handle endian differences
 	memcpy(config, buf + 1, sizeof(*config));
 
-	// this value is hardcoded in the DK1 and DK2 firmware
-	if ((hmd->variant == RIFT_VARIANT_DK1 || hmd->variant == RIFT_VARIANT_DK2) &&
-	    config->sample_rate != IMU_SAMPLE_RATE) {
+	// this value is hardcoded in the DK2 firmware
+	if ((hmd->variant == RIFT_VARIANT_DK2) && config->sample_rate != IMU_SAMPLE_RATE) {
 		HMD_ERROR(hmd, "Got invalid config from headset, got sample rate %d when expected %d",
 		          config->sample_rate, IMU_SAMPLE_RATE);
 		return -1;
@@ -151,6 +150,12 @@ rift_set_config(struct rift_hmd *hmd, struct rift_config_report *config)
 }
 
 int
+rift_set_custom_pattern(struct rift_hmd *hmd, struct rift_custom_pattern_report *pattern)
+{
+	return rift_send_report(hmd, false, FEATURE_REPORT_CUSTOM_PATTERN, pattern, sizeof(*pattern));
+}
+
+int
 rift_get_tracking_report(struct rift_hmd *hmd, struct rift_tracking_report *tracking_report)
 {
 	uint8_t buf[REPORT_MAX_SIZE] = {0};
@@ -199,7 +204,7 @@ rift_parse_distortion_report(struct rift_lens_distortion_report *report, struct 
 		data.max_r = rift_decode_fixed_point_uint16(report_data.max_r, 0, 14);
 		data.meters_per_tan_angle_at_center =
 		    rift_decode_fixed_point_uint16(report_data.meters_per_tan_angle_at_center, 0, 19);
-		for (uint16_t i = 0; i < CHROMATIC_ABBERATION_COEFFEICENT_COUNT; i += 1) {
+		for (uint16_t i = 0; i < U_RIFT_CHROMATIC_ABBERATION_COUNT; i += 1) {
 			data.chromatic_abberation[i] =
 			    rift_decode_fixed_point_uint16(report_data.chromatic_abberation[i], 0x8000, 19);
 		}

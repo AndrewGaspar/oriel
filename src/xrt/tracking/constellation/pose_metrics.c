@@ -110,7 +110,7 @@ find_best_matching_led(struct pose_metrics_visible_led_info *led_points,
 static void
 check_pose_prior(struct pose_metrics *score,
                  const struct xrt_pose *pose,
-                 struct xrt_pose *pose_prior,
+                 const struct xrt_pose *pose_prior,
                  const struct xrt_vec3 *pos_error_thresh,
                  const struct xrt_vec3 *rot_error_thresh)
 {
@@ -122,7 +122,7 @@ check_pose_prior(struct pose_metrics *score,
 
 	math_quat_unrotate(&pose->orientation, &pose_prior->orientation, &orient_diff);
 	math_quat_normalize(&orient_diff);
-	math_quat_ln(&orient_diff, &score->orient_error);
+	math_quat_ln_so3(&orient_diff, &score->orient_error);
 
 	// Check each component of position and rotation are within the passed error bound and
 	// clear any return flag that's not set
@@ -214,12 +214,10 @@ get_visible_leds_and_bounds(const struct xrt_pose *T_cam_obj,
 		}
 
 		// Calculate the expected size of an LED at this distance
-		double led_radius_px = 4.0;
-		const double led_radius_mm = led->radius_m * 1000.0;
-		led_radius_px = focal_length * led_radius_mm / led_pos_m->z / 1000.0;
+		const double led_radius_px = focal_length * led->radius_m / led_pos_m->z;
 
 		LOG_SPEW("LED id %d led_radius_px %f = focal length %f led_radius %f Z = %f m", led_model->leds[i].id,
-		         led_radius_px, focal_length, led_radius_mm, led_pos_m->z);
+		         led_radius_px, focal_length, led->radius_m, led_pos_m->z);
 
 		// Convert the position to a unit vector for dot product comparison
 		struct xrt_vec3 view_vec = *led_pos_m;
@@ -290,6 +288,7 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
 	match_info->reprojection_error = 0.0;
 	match_info->matched_blobs = 0;
 	match_info->unmatched_blobs = 0;
+	match_info->degenerate_solution = false;
 
 	get_visible_leds_and_bounds(pose, led_model, calib, match_info->visible_leds, &match_info->num_visible_leds,
 	                            &match_info->bounds);
@@ -304,7 +303,7 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
 		t_constellation_device_id_t led_object_id = b->matched_device_id;
 
 		// Skip blobs which already have an ID not belonging to this device
-		if (led_object_id != XRT_CONSTELLATION_INVALID_LED_ID && led_object_id != device_id) {
+		if (led_object_id != XRT_CONSTELLATION_INVALID_DEVICE_ID && led_object_id != device_id) {
 			continue;
 		}
 
@@ -345,6 +344,11 @@ pose_metrics_match_pose_to_blobs(const struct xrt_pose *pose,
 	}
 
 	match_info->all_led_ids_matched = all_led_ids_matched;
+
+	// This is a degenerate solution, we have no way to check if this solve is bad within some error.
+	if (match_info->matched_blobs <= 3) {
+		match_info->degenerate_solution = true;
+	}
 }
 
 void
@@ -365,7 +369,7 @@ void
 pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
                                       const struct xrt_pose *pose,
                                       bool prior_must_match,
-                                      struct xrt_pose *pose_prior,
+                                      const struct xrt_pose *pose_prior,
                                       const struct xrt_vec3 *pos_error_thresh,
                                       const struct xrt_vec3 *rot_error_thresh,
                                       struct t_blob *blobs,
@@ -395,8 +399,12 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
 	score->unmatched_blobs = blob_match_info.unmatched_blobs;
 	score->visible_leds = blob_match_info.num_visible_leds;
 
+	if (blob_match_info.degenerate_solution) {
+		POSE_SET_FLAGS(score, POSE_MATCH_DEGENERATE);
+	}
+
 	if (blob_match_info.all_led_ids_matched) {
-		score->match_flags |= POSE_MATCH_LED_IDS;
+		POSE_SET_FLAGS(score, POSE_MATCH_LED_IDS);
 	}
 
 	double error_per_led = score->reprojection_error / score->matched_blobs;
@@ -408,6 +416,24 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
 		assert(rot_error_thresh != NULL);
 
 		check_pose_prior(score, pose, pose_prior, pos_error_thresh, rot_error_thresh);
+
+		if (POSE_HAS_FLAGS(score, POSE_MATCH_POSITION | POSE_MATCH_ORIENT)) {
+			if (score->matched_blobs <
+			    led_model->match_parameters.min_leds_for_correspondence_search_with_prior) {
+				// The pose had too few LEDs for a with-prior match.
+				POSE_SET_FLAGS(score, POSE_MATCH_DEGENERATE);
+			} else {
+				// The pose matched the prior, and had enough LEDs for a with-prior match.
+			}
+		} else if (score->matched_blobs <
+		           led_model->match_parameters.min_leds_for_correspondence_search_without_prior) {
+			// The pose had too few LEDs for a without-prior match
+			POSE_SET_FLAGS(score, POSE_MATCH_DEGENERATE);
+		}
+	} else if (blob_match_info.matched_blobs <
+	           led_model->match_parameters.min_leds_for_correspondence_search_without_prior) {
+		// Pose had too few LEDs for a without-prior match
+		POSE_SET_FLAGS(score, POSE_MATCH_DEGENERATE);
 	}
 
 	// Don't add GOOD/STRONG flags if matched fewer than 3 blobs
@@ -428,11 +454,17 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
 			if (error_per_led < 1.5) {
 				score->match_flags |= POSE_MATCH_STRONG;
 			}
+		} else {
+			LOG_SPEW("Failed prior match within pos (%f, %f, %f) rot (%f, %f, %f)", pos_error_thresh->x,
+			         pos_error_thresh->y, pos_error_thresh->z, rot_error_thresh->x, rot_error_thresh->y,
+			         rot_error_thresh->z);
 		}
 	} else if (prior_must_match) {
+		LOG_SPEW("Pose doesn't match prior, but we require it to do so");
+
 		// If we must match the prior and failed, bail out
 		goto done;
-	} else if (score->visible_leds > 6 && score->matched_blobs > 6 && error_per_led < 3.0 &&
+	} else if (score->visible_leds > 4 && score->matched_blobs > 4 && error_per_led < 3.0 &&
 	           (score->unmatched_blobs * 4 <= score->matched_blobs ||
 	            (2 * score->visible_leds <= 3 * score->matched_blobs))) {
 		/*
@@ -447,12 +479,20 @@ pose_metrics_evaluate_pose_with_prior(struct pose_metrics *score,
 		if (pose_prior == NULL && error_per_led < 1.5) {
 			score->match_flags |= POSE_MATCH_STRONG;
 		}
+
+		LOG_SPEW("Got good match with %d visible LEDs, %d matched blobs, %d unmatched blobs, error per LED %f",
+		         score->visible_leds, score->matched_blobs, score->unmatched_blobs, error_per_led);
+	} else {
+		LOG_SPEW(
+		    "Failed to get good match with %d visible LEDs, %d matched blobs, %d unmatched blobs, error per "
+		    "LED %f",
+		    score->visible_leds, score->matched_blobs, score->unmatched_blobs, error_per_led);
 	}
 
+done:
 	LOG_SPEW("score for pose is %u matched %u unmatched %u visible %f error", score->matched_blobs,
 	         score->unmatched_blobs, score->visible_leds, score->reprojection_error);
 
-done:
 	if (out_bounds) {
 		*out_bounds = blob_match_info.bounds;
 	}
@@ -461,43 +501,89 @@ done:
 bool
 pose_metrics_score_is_better_pose(struct pose_metrics *old_score, struct pose_metrics *new_score)
 {
-	// If our previous best pose was "strong", only take better "strong" poses
-	if (POSE_HAS_FLAGS(old_score, POSE_MATCH_STRONG) && !POSE_HAS_FLAGS(new_score, POSE_MATCH_STRONG)) {
+	/*
+	 * If our previous best pose was "strong", only take better "strong" poses.
+	 * However, don't take that into account with a P3P solve, a strong P3P solve is worse than a good P4P+ solve.
+	 */
+	if (!POSE_HAS_FLAGS(old_score, POSE_MATCH_DEGENERATE) && //
+	    POSE_HAS_FLAGS(old_score, POSE_MATCH_STRONG) &&      //
+	    !POSE_HAS_FLAGS(new_score, POSE_MATCH_STRONG)) {     //
 		return false;
 	}
 
-	// If the old score wasn't any good, but the new one is - take the new one
-	if (!POSE_HAS_FLAGS(old_score, POSE_MATCH_GOOD) && POSE_HAS_FLAGS(new_score, POSE_MATCH_GOOD)) {
+	/*
+	 * If the old score wasn't good, but the new one is, take the new one.
+	 * However, don't allow a good P3P to override a non-good P4P+.
+	 */
+	if (!POSE_HAS_FLAGS(new_score, POSE_MATCH_DEGENERATE) && //
+	    !POSE_HAS_FLAGS(old_score, POSE_MATCH_GOOD) &&       //
+	    POSE_HAS_FLAGS(new_score, POSE_MATCH_GOOD)) {        //
 		return true;
 	}
 
-	double new_error_per_led = new_score->reprojection_error / new_score->matched_blobs;
-	double best_error_per_led = 10.0;
+	/*
+	 * A score that matched nothing has a reprojection error of zero, which would otherwise read as a perfect fit
+	 * rather than as the absence of one. Both forms start at the worst error so that only a score with something
+	 * to say about the blobs can win a comparison below.
+	 */
+	double new_error = WORST_REPROJECTION_ERROR;
+	double new_error_per_led = WORST_REPROJECTION_ERROR;
+	if (new_score->matched_blobs > 0) {
+		new_error = new_score->reprojection_error;
+		new_error_per_led = new_score->reprojection_error / new_score->matched_blobs;
+	}
 
+	double old_error = WORST_REPROJECTION_ERROR;
+	double old_error_per_led = WORST_REPROJECTION_ERROR;
 	if (old_score->matched_blobs > 0) {
-		best_error_per_led = old_score->reprojection_error / old_score->matched_blobs;
+		old_error = old_score->reprojection_error;
+		old_error_per_led = old_score->reprojection_error / old_score->matched_blobs;
+	}
+
+	/*
+	 * If either score is a P3P solve, then the best error per LED is incomputable since a P3P solve inherently has
+	 * mathematically almost no error. Penalize it so that zero reprojection error doesn't overwhelm the fact it's a
+	 * P3P solve and more LEDs is better.
+	 */
+	if (POSE_HAS_FLAGS(new_score, POSE_MATCH_DEGENERATE)) {
+		new_error_per_led = WORST_REPROJECTION_ERROR;
+		new_error = WORST_REPROJECTION_ERROR;
+	}
+	if (POSE_HAS_FLAGS(old_score, POSE_MATCH_DEGENERATE)) {
+		old_error_per_led = WORST_REPROJECTION_ERROR;
+		old_error = WORST_REPROJECTION_ERROR;
 	}
 
 	// Prefer more matched blobs with tighter error/LED
-	if (old_score->matched_blobs < new_score->matched_blobs && (new_error_per_led < best_error_per_led)) {
+	if (old_score->matched_blobs < new_score->matched_blobs && (new_error_per_led < old_error_per_led)) {
 		return true;
 	}
 
-	// Prefer at least 2 more matched blobs with slightly worse error/LED
-	if (old_score->matched_blobs + 1 < new_score->matched_blobs && (new_error_per_led < best_error_per_led * 1.1)) {
+	/*
+	 * Prefer at least 2 more matched blobs with slightly worse error/LED.
+	 *
+	 * This is also the only branch a degenerate solve can win against a score that matched nothing, since both
+	 * sides are then the worst error and it is the 10% slack that separates them. Without it the first degenerate
+	 * pose of a search would never be recorded as the best one at all.
+	 */
+	if (old_score->matched_blobs + 1 < new_score->matched_blobs && (new_error_per_led < old_error_per_led * 1.1)) {
 		return true;
 	}
 
 	// Else, prefer closer reprojection with at least as many matches
-	if (old_score->matched_blobs == new_score->matched_blobs &&
-	    new_score->reprojection_error < old_score->reprojection_error) {
+	if (old_score->matched_blobs == new_score->matched_blobs && new_error < old_error) {
 		return true;
 	}
 
-	// If both scores have pose priors, prefer the one where the orientation better matches the prior
+	/*
+	 * If both scores have pose priors, prefer the one where the orientation better matches the prior
+	 * BUT only if reprojection error is comparable (within 20%)
+	 */
 	if (POSE_HAS_FLAGS(old_score, POSE_HAD_PRIOR) && POSE_HAS_FLAGS(new_score, POSE_HAD_PRIOR)) {
-		if (m_vec3_len(new_score->orient_error) < m_vec3_len(old_score->orient_error)) {
-			return true;
+		if (old_score->matched_blobs == new_score->matched_blobs && new_error < old_error * 1.2) {
+			if (m_vec3_len(new_score->orient_error) < m_vec3_len(old_score->orient_error)) {
+				return true;
+			}
 		}
 	}
 

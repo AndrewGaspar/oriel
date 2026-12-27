@@ -30,8 +30,6 @@ typedef xrt_result_t (*comp_multi_view_config_callback_func_t)(struct xrt_compos
  * compositor and destroyed by it.
  *
  * @param xcn           Native compositor that client are multi-plexed to.
- * @param head_xdev     Head device to poll for user presence each frame, or NULL
- *                      if none is presence-capable (poll is skipped entirely).
  * @param upaf          App pacing factory, one pacer created per client.
  * @param xsci          Information to be exposed.
  * @param do_warm_start Should we always submit a frame at startup.
@@ -41,7 +39,6 @@ typedef xrt_result_t (*comp_multi_view_config_callback_func_t)(struct xrt_compos
  */
 xrt_result_t
 comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
-                                    struct xrt_device *head_xdev,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,

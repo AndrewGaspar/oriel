@@ -132,6 +132,28 @@ enum xrt_layer_composition_flags
 	 * see XrCompositionLayerDepthTestFB.
 	 */
 	XRT_LAYER_COMPOSITION_DEPTH_TEST = 1u << 10u,
+
+	/*!
+	 * This layer has inverted alpha,
+	 * see @p XR_COMPOSITION_LAYER_INVERTED_ALPHA_BIT_EXT
+	 */
+	XRT_LAYER_COMPOSITION_INVERTED_ALPHA_BIT = 1u << 11u,
+
+	/*!
+	 * When "emulating" a quad view projection layer with two stereo
+	 * projection layers this is used to tag the context (background) layer
+	 * that the inset layer is blended with.
+	 */
+	XRT_LAYER_SPLIT_QUAD_VIEW_CONTEXT = 1u << 12u,
+
+	/*!
+	 * When "emulating" a quad view projection layer with two stereo
+	 * projection layers this is used to tag the inset layer so that the
+	 * compositor can apply blending between the two. Essentially this tells
+	 * the compositor to blend the edges of this layer with the context
+	 * layer below it.
+	 */
+	XRT_LAYER_SPLIT_QUAD_VIEW_INSET = 1u << 13u,
 };
 
 /*!
@@ -526,6 +548,13 @@ enum xrt_swapchain_create_flags
 	XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT = (1u << 0u),
 	//! Signals that the allocator should only allocate one image.
 	XRT_SWAPCHAIN_CREATE_STATIC_IMAGE = (1u << 1u),
+	/*!
+	 * Signals to the compositor to use the equivalent sRGB format of the UNORM swapchain.
+	 *
+	 * The swapchain must have @ref XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT and must have
+	 * both formats in the format list.
+	 */
+	XRT_SWAPCHAIN_CREATE_SAMPLE_AS_SRGB = (1u << 2u),
 };
 
 /*!
@@ -2012,17 +2041,6 @@ struct xrt_swapchain_gl
 };
 
 /*!
- * Base class for an OpenGL (ES) client compositor.
- *
- * @ingroup xrt_iface comp_client
- * @extends xrt_compositor
- */
-struct xrt_compositor_gl
-{
-	struct xrt_compositor base;
-};
-
-/*!
  * Down-cast helper.
  *
  * @private @memberof xrt_swapchain_gl
@@ -2033,19 +2051,6 @@ static inline struct xrt_swapchain_gl *
 xrt_swapchain_gl(struct xrt_swapchain *xsc)
 {
 	return (struct xrt_swapchain_gl *)xsc;
-}
-
-/*!
- * Down-cast helper.
- *
- * @private @memberof xrt_compositor_gl
- *
- * @todo unused - remove?
- */
-static inline struct xrt_compositor_gl *
-xrt_compositor_gl(struct xrt_compositor *xc)
-{
-	return (struct xrt_compositor_gl *)xc;
 }
 
 
@@ -2071,18 +2076,6 @@ struct xrt_swapchain_vk
 };
 
 /*!
- * Base class for a Vulkan client compositor.
- *
- * @ingroup xrt_iface comp_client
- * @extends xrt_compositor
- */
-struct xrt_compositor_vk
-{
-	//! @public Base
-	struct xrt_compositor base;
-};
-
-/*!
  * Down-cast helper.
  *
  * @private @memberof xrt_swapchain_vk
@@ -2093,19 +2086,6 @@ static inline struct xrt_swapchain_vk *
 xrt_swapchain_vk(struct xrt_swapchain *xsc)
 {
 	return (struct xrt_swapchain_vk *)xsc;
-}
-
-/*!
- * Down-cast helper.
- *
- * @private @memberof xrt_compositor_vk
- *
- * @todo unused - remove?
- */
-static inline struct xrt_compositor_vk *
-xrt_compositor_vk(struct xrt_compositor *xc)
-{
-	return (struct xrt_compositor_vk *)xc;
 }
 
 #if defined(XRT_HAVE_D3D11) || defined(XRT_DOXYGEN)
@@ -2129,18 +2109,6 @@ struct xrt_swapchain_d3d11
 
 	//! Images to be used by the caller.
 	ID3D11Texture2D *images[XRT_MAX_SWAPCHAIN_IMAGES];
-};
-
-/*!
- * Base class for a D3D11 client compositor.
- *
- * @ingroup xrt_iface comp_client
- * @extends xrt_compositor
- */
-struct xrt_compositor_d3d11
-{
-	//! @public Base
-	struct xrt_compositor base;
 };
 
 /*!
@@ -2179,17 +2147,6 @@ struct xrt_swapchain_d3d12
 	ID3D12Resource *images[XRT_MAX_SWAPCHAIN_IMAGES];
 };
 
-/*!
- * Base class for a D3D12 client compositor.
- *
- * @ingroup xrt_iface comp_client
- * @extends xrt_compositor
- */
-struct xrt_compositor_d3d12
-{
-	//! @public Base
-	struct xrt_compositor base;
-};
 #endif
 
 /*
@@ -2470,6 +2427,32 @@ struct xrt_system_compositor_info
 
 	//! Whether submitting projection layers of a differing FOV from the target FOV is supported.
 	bool supports_fov_mutable;
+
+	/*!
+	 * The compositor supports emulating quad views with insets even if the
+	 * device is only a stereo device. The views are split into two stereo
+	 * projections layers by the state trackers and tagged with the correct
+	 * layer type tags.
+	 *
+	 * This only needs to be set if the compositor hasn't exposed a
+	 * view_configs with the XRT_VIEW_TYPE_QUAD type, as that will also
+	 * cause the state tracker to submit split quad views with stereo
+	 * devices.
+	 */
+	bool supports_emulated_quad_views_with_inset;
+};
+
+/*!
+ * Details about the currently running session of an xrt_compositor.
+ *
+ * @related xrt_multi_compositor_control
+ */
+struct xrt_compositor_session_running_state
+{
+	//! Whether or not this session has been begun.
+	bool running;
+	//! The active view type of the session
+	enum xrt_view_type active_view_type;
 };
 
 struct xrt_system_compositor;
@@ -2545,6 +2528,13 @@ struct xrt_multi_compositor_control
 	                                               struct xrt_compositor *xc,
 	                                               float from_display_refresh_rate_hz,
 	                                               float to_display_refresh_rate_hz);
+
+	/*!
+	 * This function returns the state of the currently running session.
+	 */
+	xrt_result_t (*session_get_running_state)(struct xrt_system_compositor *xsc,
+	                                          struct xrt_compositor *xc,
+	                                          struct xrt_compositor_session_running_state *out_running_state);
 };
 
 /*!
@@ -2727,6 +2717,28 @@ xrt_syscomp_notify_display_refresh_changed(struct xrt_system_compositor *xsc,
 
 	return xsc->xmcc->notify_display_refresh_changed(xsc, xc, from_display_refresh_rate_hz,
 	                                                 to_display_refresh_rate_hz);
+}
+
+/*!
+ * @copydoc xrt_multi_compositor_control::session_get_running_state
+ *
+ * Helper for calling through the function pointer.
+ *
+ * If the system compositor @p xsc does not implement @ref xrt_multi_composition_control,
+ * this returns @ref XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED.
+ *
+ * @public @memberof xrt_system_compositor
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_syscomp_session_get_running_state(struct xrt_system_compositor *xsc,
+                                      struct xrt_compositor *xc,
+                                      struct xrt_compositor_session_running_state *out_running_state)
+{
+	if (xsc->xmcc == NULL) {
+		return XRT_ERROR_MULTI_SESSION_NOT_IMPLEMENTED;
+	}
+
+	return xsc->xmcc->session_get_running_state(xsc, xc, out_running_state);
 }
 
 /*!

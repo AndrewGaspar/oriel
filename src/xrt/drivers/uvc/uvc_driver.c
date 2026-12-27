@@ -12,6 +12,8 @@
  */
 
 #include "util/u_debug.h"
+#include "util/u_frameserver.h"
+#include "util/u_time.h"
 
 #include "math/m_api.h"
 
@@ -213,6 +215,7 @@ process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 
 			frame->timestamp = time;
 			frame->source_timestamp = pts;
+			frame->source_sequence = stream->sequence_id++;
 			frame->stride = stream->parameters.stride;
 			frame->width = stream->parameters.width;
 			frame->height = stream->parameters.height;
@@ -223,10 +226,15 @@ process_payload(struct uvc_fs *stream, unsigned char *payload, size_t len)
 			// frame timestamp to be based on timestamps given by the device, rather than receive
 			// time.
 			timepoint_ns custom_timestamp;
+			uint64_t custom_sequence_id = frame->source_sequence;
 			if (stream->get_frame_timestamp &&
-			    stream->get_frame_timestamp(stream->get_frame_timestamp_user_data, &custom_timestamp,
-			                                pts)) {
+			    stream->get_frame_timestamp(stream->get_frame_timestamp_user_data, //
+			                                &custom_timestamp,                     //
+			                                &custom_sequence_id,                   //
+			                                time,                                  //
+			                                pts)) {                                //
 				frame->timestamp = custom_timestamp;
+				frame->source_sequence = custom_sequence_id;
 			}
 
 			if (stream->skip_frame_start != 0 && stream->cur_frame) {
@@ -342,7 +350,7 @@ iso_transfer_cb(struct libusb_transfer *transfer)
 		}
 
 		// sleep 500us between retries
-		os_nanosleep(OS_NS_PER_USEC * 500);
+		os_nanosleep(U_TIME_1US_IN_NS * 500);
 	}
 
 	if (ret < 0) {
@@ -354,34 +362,40 @@ iso_transfer_cb(struct libusb_transfer *transfer)
 	}
 }
 
-static bool
+static xrt_result_t
 uvc_fs_enumerate_modes(struct xrt_fs *xfs, struct xrt_fs_mode **out_modes, uint32_t *out_count)
 {
 	struct uvc_fs *fs = uvc_fs(xfs);
 
-	*out_count = 1;
 	*out_modes = U_TYPED_ARRAY_CALLOC(struct xrt_fs_mode, *out_count);
+	if ((*out_modes) == NULL) {
+		return XRT_ERROR_ALLOCATION;
+	}
+	*out_count = 1;
+
 	(**out_modes) = fs->mode;
 
-	return true;
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 uvc_fs_configure_capture(struct xrt_fs *xfs, struct xrt_fs_capture_parameters *cp)
 {
 	// @todo
-	return false;
+	return XRT_SUCCESS;
 }
 
-static bool
-uvc_fs_is_running(struct xrt_fs *xfs)
+static xrt_result_t
+uvc_fs_is_running(struct xrt_fs *xfs, bool *out_is_running)
 {
 	struct uvc_fs *fs = uvc_fs(xfs);
 
-	return fs->is_running;
+	(*out_is_running) = fs->is_running;
+
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 uvc_fs_stream_stop(struct xrt_fs *xfs)
 {
 	int ret;
@@ -426,10 +440,10 @@ uvc_fs_stream_stop(struct xrt_fs *xfs)
 	free(stream->alloced_frames);
 	free(stream->free_frames);
 
-	return true;
+	return XRT_SUCCESS;
 }
 
-static bool
+static xrt_result_t
 uvc_fs_stream_start(struct xrt_fs *xfs,
                     struct xrt_frame_sink *xs,
                     enum xrt_fs_capture_type capture_type,
@@ -452,7 +466,7 @@ uvc_fs_stream_start(struct xrt_fs *xfs,
 	ret = libusb_set_interface_alt_setting(stream->devh, 1, stream->alt_setting);
 	if (ret) {
 		UVC_ERROR(stream, "Failed to set interface alt setting %d", stream->alt_setting);
-		return false;
+		return XRT_ERROR_USB_COMMAND_FAILED;
 	}
 
 	stream->is_running = true;
@@ -485,12 +499,12 @@ uvc_fs_stream_start(struct xrt_fs *xfs,
 			stream->active_transfers = i;
 
 			uvc_fs_stream_stop((struct xrt_fs *)stream);
-			return false;
+			return XRT_ERROR_USB_COMMAND_FAILED;
 		}
 	}
 
 	stream->active_transfers = stream->num_transfers;
-	return true;
+	return XRT_SUCCESS;
 }
 
 static void
@@ -539,6 +553,7 @@ uvc_fs_create(libusb_context *usb_ctx,
 
 	struct uvc_fs *stream = U_TYPED_CALLOC(struct uvc_fs);
 	stream->log_level = debug_get_log_option_uvc_log();
+	u_frameserver_populate_function_pointers(&stream->base);
 	stream->base.enumerate_modes = uvc_fs_enumerate_modes;
 	stream->base.configure_capture = uvc_fs_configure_capture;
 	stream->base.stream_start = uvc_fs_stream_start;
@@ -658,9 +673,11 @@ uvc_fs_create(libusb_context *usb_ctx,
 		libusb_set_iso_packet_lengths(stream->transfer[i], packet_size);
 	}
 
-	stream->mode = (struct xrt_fs_mode){.format = stream->parameters.format,
-	                                    .width = stream->parameters.width,
-	                                    .height = stream->parameters.height};
+	stream->mode = (struct xrt_fs_mode){
+	    .format = stream->parameters.format,
+	    .width = stream->parameters.width,
+	    .height = stream->parameters.height,
+	};
 
 	// It's now safe to add it to the context.
 	xrt_frame_context_add(xfctx, &stream->node);

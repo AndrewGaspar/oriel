@@ -19,24 +19,73 @@
 
 
 XrResult
+oxr_handle_array_init(struct oxr_logger *log, struct oxr_handle_array *array)
+{
+#ifndef NDEBUG
+	if (array->init) {
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE,
+		                 "Attempted to initialize an already initialized handle array");
+	}
+#endif
+
+	(*array) = (struct oxr_handle_array){
+	    .handles = NULL,
+	    .count = 0,
+	    .capacity = 0,
+	};
+
+	if (os_mutex_init(&array->mutex) != 0) {
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Failed to initialize mutex for handle array");
+	}
+
+#ifndef NDEBUG
+	array->init = true;
+#endif
+
+	return XR_SUCCESS;
+}
+
+XrResult
 oxr_handle_array_destroy(struct oxr_logger *log, struct oxr_handle_array *array, int level)
 {
-	// Destroy child handles
-	for (uint32_t i = 0; i < array->count; ++i) {
-		struct oxr_handle_base *child = array->handles[i];
+#ifndef NDEBUG
+	if (!array->init) {
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Attempted to destroy an uninitialized handle array");
+	}
+#endif
 
-		if (child != NULL) {
-			XrResult result = oxr_handle_destroy_internal(log, child, level + 1);
-			if (result != XR_SUCCESS) {
-				return result;
-			}
+	/*
+	 * Destroying a child causes it to remove itself from this array (via
+	 * oxr_handle_destroy_internal -> oxr_handle_array_remove), which shifts
+	 * the remaining entries down and decrements count. So we must not walk
+	 * the array with an incrementing index; instead keep destroying the
+	 * current head until the array is empty.
+	 */
+	while (array->count > 0) {
+		struct oxr_handle_base *child = array->handles[0];
+
+		if (child == NULL) {
+			// Should not happen, but guard against an infinite loop.
+			oxr_handle_array_remove(array, 0);
+			continue;
+		}
+
+		XrResult result = oxr_handle_destroy_internal(log, child, level + 1);
+		if (result != XR_SUCCESS) {
+			return result;
 		}
 	}
+
+	os_mutex_destroy(&array->mutex);
 
 	free(array->handles);
 	array->handles = NULL;
 	array->count = 0;
 	array->capacity = 0;
+
+#ifndef NDEBUG
+	array->init = false;
+#endif
 
 	return XR_SUCCESS;
 }
@@ -44,8 +93,12 @@ oxr_handle_array_destroy(struct oxr_logger *log, struct oxr_handle_array *array,
 bool
 oxr_handle_array_add(struct oxr_handle_array *array, struct oxr_handle_base *handle)
 {
+	assert(array->init);
+
 	// Count should never exceed capacity
 	assert(array->count <= array->capacity);
+
+	os_mutex_lock(&array->mutex);
 
 	if (array->count == array->capacity) {
 		uint32_t new_capacity = MAX(1, array->capacity * 2);
@@ -53,6 +106,8 @@ oxr_handle_array_add(struct oxr_handle_array *array, struct oxr_handle_base *han
 		U_ARRAY_REALLOC_OR_FREE(array->handles, struct oxr_handle_base *, new_capacity);
 
 		if (array->handles == NULL) {
+			os_mutex_unlock(&array->mutex);
+
 			return false;
 		}
 
@@ -63,13 +118,21 @@ oxr_handle_array_add(struct oxr_handle_array *array, struct oxr_handle_base *han
 	assert(array->count < array->capacity);
 
 	array->handles[array->count++] = handle;
+
+	os_mutex_unlock(&array->mutex);
+
 	return true;
 }
 
 bool
 oxr_handle_array_remove(struct oxr_handle_array *array, uint32_t index)
 {
+	assert(array->init);
+
+	os_mutex_lock(&array->mutex);
 	if (index >= array->count) {
+		os_mutex_unlock(&array->mutex);
+
 		assert(!"Attempted to remove handle at index greater than or equal to count");
 		return false;
 	}
@@ -80,6 +143,8 @@ oxr_handle_array_remove(struct oxr_handle_array *array, uint32_t index)
 	}
 	array->handles[array->count - 1] = NULL;
 	array->count--;
+
+	os_mutex_unlock(&array->mutex);
 
 	return true;
 }

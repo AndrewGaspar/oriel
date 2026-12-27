@@ -171,9 +171,9 @@ handle_imu_update(struct rift_s_controller *ctrl,
 			return;
 		}
 
-		ctrl->last_imu_device_time_ns += (timepoint_ns)dt * OS_NS_PER_USEC;
+		ctrl->last_imu_device_time_ns += (timepoint_ns)dt * U_TIME_1US_IN_NS;
 	} else {
-		ctrl->last_imu_device_time_ns = (timepoint_ns)imu_timestamp * OS_NS_PER_USEC;
+		ctrl->last_imu_device_time_ns = (timepoint_ns)imu_timestamp * U_TIME_1US_IN_NS;
 		ctrl->imu_time_valid = true;
 	}
 	ctrl->imu_timestamp32 = imu_timestamp;
@@ -372,10 +372,8 @@ ctrl_config_cb(bool success, uint8_t *response_bytes, int response_bytes_len, st
 	if (response_bytes_len < 16) {
 		char buf[16384] = "";
 		int bufsize = sizeof(buf) - 2;
-		int printed = 0;
 
-		printed += rift_s_snprintf_hexdump_buffer(buf + printed, bufsize - printed, "Controller Config",
-		                                          response_bytes, response_bytes_len);
+		rift_s_snprintf_hexdump_buffer(buf, bufsize, "Controller Config", response_bytes, response_bytes_len);
 
 		RIFT_S_ERROR("Failed to read controller config block - only got %d bytes\n%s", response_bytes_len, buf);
 		return;

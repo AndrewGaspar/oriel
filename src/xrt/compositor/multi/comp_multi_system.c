@@ -12,7 +12,7 @@
 
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_defines.h"
-#include "xrt/xrt_device.h"
+#include "xrt/xrt_results.h"
 #include "xrt/xrt_session.h"
 
 #include "os/os_time.h"
@@ -66,23 +66,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(thread_realtime, "XRT_COMPOSITOR_THREAD_REALTIME", fa
  * work. rtkit clamps it to its MaxRealtimePriority (20 by default).
  */
 DEBUG_GET_ONCE_NUM_OPTION(thread_rt_priority, "XRT_COMPOSITOR_THREAD_RT_PRIORITY", 10)
-
-/*
- * Decouple the user-presence (XR_EXT_user_presence) poll from the native render loop.
- *
- * By default presence is sampled on a dedicated low-cadence thread instead of once per
- * native frame. The per-frame poll starves whenever the render loop blocks — most notably
- * DRM-lease direct mode: doffing the glasses turns the OLED off, no vblank is produced, the
- * fake pacer that phase-locks to VK_EXT_display_control FIRST_PIXEL_OUT events stalls, and the
- * multi main loop stops iterating, so the doff (presence=false) event never fires. A separate
- * timer thread keeps sampling regardless of frame pumping. Set this false to fall back to the
- * old per-frame poll. Only ever matters when the head device advertises presence support.
- */
-DEBUG_GET_ONCE_BOOL_OPTION(presence_poll, "XRT_COMPOSITOR_PRESENCE_POLL", true)
-
-//! Cadence of the dedicated user-presence poll thread. Comfortably above the driver's
-//! ~400ms don/doff debounce, well below human don/doff timescales.
-#define MSC_PRESENCE_POLL_MS 150
 
 
 /*
@@ -477,124 +460,6 @@ broadcast_timings_to_pacers(struct multi_system_compositor *msc,
 	os_mutex_unlock(&msc->list_and_timing_lock);
 }
 
-/*!
- * Poll the head device for user presence and, on a change (or the first poll),
- * broadcast a @ref XRT_SESSION_EVENT_USER_PRESENCE_CHANGE to every client so live
- * don/doff reaches the app as XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT. This is
- * the generic runtime propagation the vendored Monado otherwise lacks (get_presence
- * is only read once at session begin) — it fixes live presence for any
- * presence-capable driver (XReal, Rift CV1, PSVR2, ...). No-op and near-free when no
- * presence-capable head device is bound (@ref multi_system_compositor::head_xdev is
- * NULL). Called either from the dedicated presence poll thread (@ref multi_presence_loop,
- * the default) or, when that is disabled, once per native frame on the multi main loop
- * thread. Exactly one of those two callers is ever active, so @ref last_presence /
- * @ref presence_valid need no lock; the broadcast itself takes list_and_timing_lock, the
- * same lock and call path the render loop already uses.
- */
-static void
-poll_and_broadcast_presence(struct multi_system_compositor *msc)
-{
-	struct xrt_device *xdev = msc->head_xdev;
-	if (xdev == NULL) {
-		return;
-	}
-
-	bool presence = false;
-	xrt_result_t xret = xrt_device_get_presence(xdev, &presence);
-	if (xret != XRT_SUCCESS) {
-		return;
-	}
-
-	// Only act on an actual change (or the very first poll of the runtime).
-	if (msc->presence_valid && msc->last_presence == presence) {
-		return;
-	}
-	msc->last_presence = presence;
-	msc->presence_valid = true;
-
-	U_LOG_I("User presence changed: %s — broadcasting to clients.", presence ? "present" : "absent");
-
-	union xrt_session_event xse = XRT_STRUCT_INIT;
-	xse.type = XRT_SESSION_EVENT_USER_PRESENCE_CHANGE;
-	xse.presence_change.is_user_present = presence;
-
-	os_mutex_lock(&msc->list_and_timing_lock);
-	for (size_t i = 0; i < ARRAY_SIZE(msc->clients); i++) {
-		struct multi_compositor *mc = msc->clients[i];
-		if (mc == NULL) {
-			continue;
-		}
-
-		xrt_result_t pret = multi_compositor_push_event(mc, &xse);
-		if (pret != XRT_SUCCESS) {
-			U_LOG_W("Failed to push user-presence event to client: %d", pret);
-		}
-	}
-	os_mutex_unlock(&msc->list_and_timing_lock);
-}
-
-/*!
- * Dedicated user-presence poll thread. Samples the head device every @ref MSC_PRESENCE_POLL_MS
- * and broadcasts on change, decoupled from the render loop so live don/doff still reaches
- * clients when the render loop is blocked (see @ref presence_poll and @ref presence_thread_started).
- *
- * Only takes @ref multi_system_compositor::presence_oth (this thread's own helper) and, briefly,
- * @ref multi_system_compositor::list_and_timing_lock inside @ref poll_and_broadcast_presence — the
- * exact lock the render loop already uses for the same broadcast. It never takes the render loop's
- * @ref multi_system_compositor::oth, and the render loop never takes this thread's presence_oth, so
- * there is no lock-order relationship between the two threads. The render loop holds
- * list_and_timing_lock only for short critical sections and is never blocked-on-vblank while holding
- * it, so this poll can always acquire it — a blocked (display-off) render loop cannot deadlock it.
- */
-static int
-multi_presence_loop(struct multi_system_compositor *msc)
-{
-	struct os_thread_helper *oth = &msc->presence_oth;
-
-	os_thread_helper_name(oth, "Presence poll");
-
-	os_thread_helper_lock(oth);
-
-	while (os_thread_helper_is_running_locked(oth)) {
-
-		// Wait out the cadence, but wake immediately when asked to stop
-		// (os_thread_helper_stop_and_wait() clears running and signals cond).
-		int64_t deadline_ns = os_realtime_get_ns();
-		const int64_t period_ns = (int64_t)MSC_PRESENCE_POLL_MS * U_TIME_1MS_IN_NS;
-		if (deadline_ns <= INT64_MAX - period_ns) {
-			deadline_ns += period_ns;
-		} else {
-			deadline_ns = INT64_MAX;
-		}
-
-		struct timespec spec;
-		os_ns_to_timespec(deadline_ns, &spec);
-		pthread_cond_timedwait(&oth->cond, &oth->mutex, &spec);
-
-		if (!os_thread_helper_is_running_locked(oth)) {
-			break;
-		}
-
-		// Drop our own lock across the poll+broadcast: it takes the system's
-		// list_and_timing_lock, which must not be nested under presence_oth.
-		os_thread_helper_unlock(oth);
-
-		poll_and_broadcast_presence(msc);
-
-		os_thread_helper_lock(oth);
-	}
-
-	os_thread_helper_unlock(oth);
-
-	return 0;
-}
-
-static void *
-presence_thread_func(void *ptr)
-{
-	return (void *)(intptr_t)multi_presence_loop((struct multi_system_compositor *)ptr);
-}
-
 static void
 wait_frame(struct os_precise_sleeper *sleeper, struct xrt_compositor *xc, int64_t frame_id, int64_t wake_up_time_ns)
 {
@@ -633,9 +498,15 @@ update_session_state_locked(struct multi_system_compositor *msc)
 	switch (msc->sessions.state) {
 	case MULTI_SYSTEM_STATE_INIT_WARM_START:
 		// Produce at least one frame on init.
-		msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
-		xrt_comp_begin_session(xc, &begin_session_info);
-		U_LOG_I("Doing warm start, %u active app session(s).", (uint32_t)msc->sessions.active_count);
+		if (xrt_comp_begin_session(xc, &begin_session_info) == XRT_SUCCESS) {
+			msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
+			U_LOG_I("Doing warm start, %u active app session(s).", (uint32_t)msc->sessions.active_count);
+		} else {
+			msc->sessions.state = MULTI_SYSTEM_STATE_STOPPED;
+			U_LOG_E(
+			    "Native compositor failed to begin session on warm start; will retry once a "
+			    "client actually connects.");
+		}
 		break;
 
 	case MULTI_SYSTEM_STATE_STOPPED:
@@ -643,9 +514,16 @@ update_session_state_locked(struct multi_system_compositor *msc)
 			break;
 		}
 
-		msc->sessions.state = MULTI_SYSTEM_STATE_RUNNING;
-		xrt_comp_begin_session(xc, &begin_session_info);
-		U_LOG_I("Started native session, %u active app session(s).", (uint32_t)msc->sessions.active_count);
+		if (xrt_comp_begin_session(xc, &begin_session_info) == XRT_SUCCESS) {
+			msc->sessions.state = MULTI_SYSTEM_STATE_RUNNING;
+			U_LOG_I("Started native session, %u active app session(s).",
+			        (uint32_t)msc->sessions.active_count);
+		} else {
+			U_LOG_E(
+			    "Native compositor failed to begin session, %u active app session(s) still "
+			    "waiting.",
+			    (uint32_t)msc->sessions.active_count);
+		}
 		break;
 
 	case MULTI_SYSTEM_STATE_RUNNING:
@@ -683,7 +561,7 @@ static int
 multi_main_loop(struct multi_system_compositor *msc)
 {
 	U_TRACE_SET_THREAD_NAME("Multi Client Module");
-	os_thread_helper_name(&msc->oth, "Multi Client Module");
+	os_thread_name_self("Multi Client Module");
 
 #if defined(XRT_OS_LINUX) && !defined(XRT_OS_ANDROID)
 	// Try to raise priority of this thread -- but only when explicitly opted in, and
@@ -764,14 +642,6 @@ multi_main_loop(struct multi_system_compositor *msc)
 
 		xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
 
-		// Poll the head device for a don/doff (user-presence) change and, on a
-		// change, broadcast it to all clients. Near-free when no presence-capable
-		// device is bound. Skipped when the dedicated presence poll thread owns this
-		// (the default for presence-capable devices) — see multi_presence_loop().
-		if (!msc->presence_thread_started) {
-			poll_and_broadcast_presence(msc);
-		}
-
 		// Re-lock the thread for check in while statement.
 		os_thread_helper_lock(&msc->oth);
 	}
@@ -850,7 +720,6 @@ system_compositor_set_z_order(struct xrt_system_compositor *xsc, struct xrt_comp
 
 	//! @todo Locking?
 	mc->state.z_order = z_order;
-	os_mutex_unlock(&msc->list_and_timing_lock);
 
 	return XRT_SUCCESS;
 }
@@ -937,6 +806,23 @@ system_compositor_notify_display_refresh_changed(struct xrt_system_compositor *x
 	return multi_compositor_push_event(mc, &xse);
 }
 
+static xrt_result_t
+system_compositor_session_get_running_state(struct xrt_system_compositor *xsc,
+                                            struct xrt_compositor *xc,
+                                            struct xrt_compositor_session_running_state *out_running_state)
+{
+	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+	struct multi_compositor *mc = multi_compositor(xc);
+	(void)msc;
+
+	(*out_running_state) = (struct xrt_compositor_session_running_state){
+	    .running = mc->state.session_active,
+	    .active_view_type = mc->state.session_view_type,
+	};
+
+	return XRT_SUCCESS;
+}
+
 
 /*
  *
@@ -969,13 +855,6 @@ static void
 system_compositor_destroy(struct xrt_system_compositor *xsc)
 {
 	struct multi_system_compositor *msc = multi_system_compositor(xsc);
-
-	// Stop and join the presence poll thread before anything it touches goes away: it
-	// broadcasts under list_and_timing_lock (destroyed below) into the clients, so it must
-	// be fully stopped before that lock, the clients, or the head device are torn down.
-	// Always initialized in create (even when the thread was never started), so this is
-	// unconditionally safe — stop_and_wait() is a no-op when it isn't running.
-	os_thread_helper_destroy(&msc->presence_oth);
 
 	// Destroy the render thread first, destroy also stops the thread.
 	os_thread_helper_destroy(&msc->oth);
@@ -1017,7 +896,6 @@ multi_system_compositor_update_session_status(struct multi_system_compositor *ms
 
 xrt_result_t
 comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
-                                    struct xrt_device *head_xdev,
                                     struct u_pacing_app_factory *upaf,
                                     comp_multi_view_config_callback_func_t get_view_config_callback,
                                     const struct xrt_system_compositor_info *xsci,
@@ -1035,16 +913,11 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 	msc->xmcc.notify_loss_pending = system_compositor_notify_loss_pending;
 	msc->xmcc.notify_lost = system_compositor_notify_lost;
 	msc->xmcc.notify_display_refresh_changed = system_compositor_notify_display_refresh_changed;
+	msc->xmcc.session_get_running_state = system_compositor_session_get_running_state;
 	msc->base.xmcc = &msc->xmcc;
 	msc->base.info = *xsci;
 	msc->upaf = upaf;
 	msc->xcn = xcn;
-	// Only keep the head device for presence polling if it actually advertises
-	// user presence, so poll_and_broadcast_presence() is a no-op otherwise.
-	msc->head_xdev = (head_xdev != NULL && head_xdev->supported.presence) ? head_xdev : NULL;
-	msc->presence_valid = false;
-	msc->last_presence = false;
-	msc->presence_thread_started = false;
 	msc->sessions.active_count = 0;
 	msc->sessions.state = do_warm_start ? MULTI_SYSTEM_STATE_INIT_WARM_START : MULTI_SYSTEM_STATE_STOPPED;
 	msc->get_view_config_callback = get_view_config_callback;
@@ -1063,24 +936,6 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
 	}
 
 	os_thread_helper_start(&msc->oth, thread_func, msc);
-
-	// Decoupled user-presence poll. Always init the helper so destroy can tear it down
-	// unconditionally, but only spin the thread for a presence-capable head device (never
-	// for null/WiVRn) and only when not disabled by env.
-	ret = os_thread_helper_init(&msc->presence_oth);
-	if (ret < 0) {
-		return XRT_ERROR_THREADING_INIT_FAILURE;
-	}
-	if (msc->head_xdev != NULL) {
-		if (debug_get_bool_option_presence_poll()) {
-			os_thread_helper_start(&msc->presence_oth, presence_thread_func, msc);
-			msc->presence_thread_started = true;
-			U_LOG_I("User-presence poll: dedicated thread, every %d ms.", MSC_PRESENCE_POLL_MS);
-		} else {
-			U_LOG_I("User-presence poll: dedicated thread disabled by "
-			        "XRT_COMPOSITOR_PRESENCE_POLL=false, polling per frame.");
-		}
-	}
 
 	*out_xsysc = &msc->base;
 

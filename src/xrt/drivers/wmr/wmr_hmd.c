@@ -37,6 +37,7 @@
 #include "util/u_trace_marker.h"
 #include "util/u_distortion_mesh.h"
 #include "util/u_sink.h"
+#include "util/u_pretty_print.h"
 
 #ifdef XRT_OS_LINUX
 #include "util/u_linux.h"
@@ -81,10 +82,6 @@ DEBUG_GET_ONCE_BOOL_OPTION(wmr_handtracking, "WMR_HANDTRACKING", true)
 //! Whether to submit samples to the SLAM tracker from the start.
 DEBUG_GET_ONCE_OPTION(slam_submit_from_start, "SLAM_SUBMIT_FROM_START", NULL)
 #endif
-
-//! Specifies the y offset of the views.
-DEBUG_GET_ONCE_NUM_OPTION(left_view_y_offset, "WMR_LEFT_DISPLAY_VIEW_Y_OFFSET", 0)
-DEBUG_GET_ONCE_NUM_OPTION(right_view_y_offset, "WMR_RIGHT_DISPLAY_VIEW_Y_OFFSET", 0)
 
 
 #define WMR_TRACE(d, ...) U_LOG_XDEV_IFL_T(&d->base, d->log_level, __VA_ARGS__)
@@ -420,7 +417,7 @@ hololens_handle_sensors_avg(struct wmr_hmd *wh, const unsigned char *buffer, int
 	os_mutex_unlock(&wh->fusion.mutex);
 
 	// SLAM tracking
-	wmr_source_push_imu_packet(wh->tracking.source, t, avg_raw_accel, avg_raw_gyro);
+	wmr_source_push_imu_packet(wh->tracking.source, WMR_HMD_IMU_INDEX, t, avg_raw_accel, avg_raw_gyro);
 }
 
 static void
@@ -470,7 +467,7 @@ hololens_handle_sensors_all(struct wmr_hmd *wh, const unsigned char *buffer, int
 	// SLAM tracking
 	for (int i = 0; i < IMU_SAMPLES_PER_PACKET; i++) {
 		timepoint_ns t = wh->packet.gyro_timestamp[i] * WMR_MS_HOLOLENS_NS_PER_TICK;
-		wmr_source_push_imu_packet(wh->tracking.source, t, raw_accel[i], raw_gyro[i]);
+		wmr_source_push_imu_packet(wh->tracking.source, WMR_HMD_IMU_INDEX, t, raw_accel[i], raw_gyro[i]);
 	}
 }
 
@@ -662,7 +659,7 @@ wmr_run_thread(void *ptr)
 	struct wmr_hmd *wh = (struct wmr_hmd *)ptr;
 
 	U_TRACE_SET_THREAD_NAME("WMR: USB-HMD");
-	os_thread_helper_name(&wh->oth, "WMR: USB-HMD");
+	os_thread_name_self("WMR: USB-HMD");
 
 #ifdef XRT_OS_LINUX
 	// Try to raise priority of this thread.
@@ -1798,15 +1795,18 @@ get_compositor_info_wmr(struct xrt_device *xdev,
 	struct wmr_hmd *wh = wmr_hmd(xdev);
 
 	double scanout_multiplier = 0.0;
+	enum xrt_panel_refresh_type refresh_mode = XRT_PANEL_REFRESH_TYPE_GLOBAL;
 	enum xrt_scanout_direction scanout_direction = XRT_SCANOUT_DIRECTION_NONE;
 
 	if (wh->hmd_desc->hmd_type == WMR_HEADSET_SAMSUNG_800ZAA ||
 	    wh->hmd_desc->hmd_type == WMR_HEADSET_SAMSUNG_XE700X3AI) {
+		refresh_mode = XRT_PANEL_REFRESH_TYPE_ROLLING;
 		scanout_direction = XRT_SCANOUT_DIRECTION_TOP_TO_BOTTOM;
 		scanout_multiplier = 1600.0 / 1624.0;
 	}
 
 	*out_info = (struct xrt_device_compositor_info){
+	    .panel_refresh_type = refresh_mode,
 	    .scanout_direction = scanout_direction,
 	    .scanout_time_ns = (int64_t)(mode->frame_interval_ns * scanout_multiplier),
 	};
@@ -1930,7 +1930,7 @@ wmr_hmd_create(enum wmr_headset_type hmd_type,
 		}
 
 		if (cur->dev_id_str && strncmp(wh->config_hdr.name, cur->dev_id_str, 64) == 0) {
-			hmd_type = cur->hmd_type;
+			assert(hmd_type == cur->hmd_type);
 			wh->hmd_desc = cur;
 			break;
 		}
@@ -1950,9 +1950,6 @@ wmr_hmd_create(enum wmr_headset_type hmd_type,
 	size_t idx = 0;
 	wh->base.hmd->blend_modes[idx++] = XRT_BLEND_MODE_OPAQUE;
 	wh->base.hmd->blend_mode_count = idx;
-
-	wh->config.eye_params[0].poly_3k.y_offset = debug_get_num_option_left_view_y_offset();
-	wh->config.eye_params[1].poly_3k.y_offset = debug_get_num_option_right_view_y_offset();
 
 	// Distortion information, fills in xdev->compute_distortion().
 	for (eye = 0; eye < 2; eye++) {
@@ -2001,10 +1998,10 @@ wmr_hmd_create(enum wmr_headset_type hmd_type,
 	}
 
 	// Stream data source into sinks (if populated)
-	bool stream_started = xrt_fs_slam_stream_start(wh->tracking.source, &sinks);
-	if (!stream_started) {
+	xrt_result_t xret = xrt_fs_slam_stream_start(wh->tracking.source, &sinks);
+	if (xret != XRT_SUCCESS) {
 		//! @todo Could reach this due to !XRT_HAVE_LIBUSB but the HMD should keep working
-		WMR_WARN(wh, "Failed to start WMR source");
+		WMR_WARN(wh, "Failed to start WMR source, got %s", u_str_xrt_result(xret));
 		wmr_hmd_destroy(&wh->base);
 		wh = NULL;
 		return;

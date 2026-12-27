@@ -1234,7 +1234,7 @@ static void *
 writer_thread(void *ptr)
 {
 	struct xreal_air_flight *f = (struct xreal_air_flight *)ptr;
-	os_thread_helper_name(&f->oth, "XREAL Air Flight");
+	os_thread_name_self("XREAL Air Flight");
 	lower_priority(f);
 
 	while (os_thread_helper_is_running(&f->oth)) {

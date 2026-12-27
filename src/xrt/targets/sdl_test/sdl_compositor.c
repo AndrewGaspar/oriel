@@ -128,6 +128,9 @@ static const char *optional_device_extensions[] = {
 #ifdef VK_EXT_calibrated_timestamps
     VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
 #endif
+#ifdef VK_KHR_calibrated_timestamps
+    VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+#endif
 #ifdef VK_EXT_robustness2
     VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
 #endif
@@ -138,6 +141,9 @@ select_instances_extensions(struct sdl_compositor *c,
                             struct u_extension_list_builder *required_builder,
                             struct u_extension_list_builder *optional_builder)
 {
+#ifdef VK_KHR_get_surface_capabilities2
+	u_extension_list_builder_append(optional_builder, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#endif
 #ifdef VK_EXT_display_surface_counter
 	u_extension_list_builder_append(optional_builder, VK_EXT_DISPLAY_SURFACE_COUNTER_EXTENSION_NAME);
 #endif
@@ -611,6 +617,6 @@ sdl_compositor_create_system(struct sdl_program *sp, struct xrt_system_composito
 	XRT_MAYBE_UNUSED xrt_result_t xret = u_pa_factory_create(&upaf);
 	assert(xret == XRT_SUCCESS && upaf != NULL);
 
-	return comp_multi_create_system_compositor(&sp->c.base.base, &sp->xdev_base, upaf,
-	                                           sdl_compositor_get_view_config, &sp->c.sys_info, false, out_xsysc);
+	return comp_multi_create_system_compositor(&sp->c.base.base, upaf, sdl_compositor_get_view_config,
+	                                           &sp->c.sys_info, false, out_xsysc);
 }

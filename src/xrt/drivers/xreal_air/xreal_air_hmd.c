@@ -1008,7 +1008,7 @@ handle_control_heartbeat_start(struct xreal_air_hmd *hmd, const struct xreal_air
 	// TODO
 }
 
-//! Update the raw display state, timing a real edge so xreal_air_hmd_get_presence() can
+//! Update the raw display state, timing a real edge so xreal_air_hmd_update_inputs() can
 //! debounce. Callers must hold device_mutex.
 static void
 xreal_air_set_display_on(struct xreal_air_hmd *hmd, bool on)
@@ -1028,7 +1028,7 @@ handle_control_display_toggled(struct xreal_air_hmd *hmd, const struct xreal_air
 {
 	// State of display: this is the hardware proximity/wear signal. The Air 2 Ultra
 	// pushes this on every physical don (state != 0 -> "Open OLED 2D") / doff
-	// (state == 0 -> "Close OLED"). Drives user-presence via get_presence.
+	// (state == 0 -> "Close OLED"). Drives user presence, see xreal_air_hmd_update_inputs().
 	// NOTE: whether the firmware sends this event at all may depend on the display
 	// mode (2D vs 3D) — log the raw state so live sessions can tell.
 	const uint8_t display_state = control->data[0];
@@ -1430,6 +1430,12 @@ adjust_display_mode(struct xreal_air_hmd *hmd)
  *
  */
 
+//! Debounce window for the hardware wear signal: a display_on edge is only handed
+//! out as a presence change once it has been stable this long, so a jittery
+//! proximity threshold can't flicker user-presence. The captured don/doff
+//! transitions were clean single edges, so this is deliberately light.
+#define XREAL_AIR_PRESENCE_DEBOUNCE_NS (400 * (timepoint_ns)U_TIME_1MS_IN_NS)
+
 static xrt_result_t
 xreal_air_hmd_update_inputs(struct xrt_device *xdev)
 {
@@ -1443,30 +1449,14 @@ xreal_air_hmd_update_inputs(struct xrt_device *xdev)
 	// Adjust display mode
 	adjust_display_mode(hmd);
 
-	os_mutex_unlock(&hmd->device_mutex);
-
-	return XRT_SUCCESS;
-}
-
-//! Debounce window for the hardware wear signal: a display_on edge is only handed
-//! out as a presence change once it has been stable this long, so a jittery
-//! proximity threshold can't flicker user-presence. The captured don/doff
-//! transitions were clean single edges, so this is deliberately light.
-#define XREAL_AIR_PRESENCE_DEBOUNCE_NS (400 * (timepoint_ns)U_TIME_1MS_IN_NS)
-
-static xrt_result_t
-xreal_air_hmd_get_presence(struct xrt_device *xdev, bool *out_presence)
-{
-	struct xreal_air_hmd *hmd = xreal_air_hmd(xdev);
-
-	os_mutex_lock(&hmd->device_mutex);
-
-	// Accept the raw hardware state only once it has held steady for the debounce
-	// window. A pre-existing stable state (the seeded one, or an edge far in the past)
-	// is accepted on the first read, so the session-begin snapshot is correct; a fresh
-	// flip is held until it settles.
-	*out_presence =
-	    xreal_air_presence_get(&hmd->presence, (int64_t)os_monotonic_get_ns(), XREAL_AIR_PRESENCE_DEBOUNCE_NS);
+	// User presence. Accept the raw hardware state only once it has held steady for the
+	// debounce window. A pre-existing stable state (the seeded one, or an edge far in the
+	// past) is accepted on the first read, so the session-begin snapshot is correct; a
+	// fresh flip is held until it settles. st/oxr reads this on every event poll.
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	hmd->base.inputs[1].value.boolean =
+	    xreal_air_presence_get(&hmd->presence, now_ns, XREAL_AIR_PRESENCE_DEBOUNCE_NS);
+	hmd->base.inputs[1].timestamp = now_ns;
 
 	os_mutex_unlock(&hmd->device_mutex);
 
@@ -1658,7 +1648,7 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 {
 	enum u_device_alloc_flags flags =
 	    (enum u_device_alloc_flags)(U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE);
-	struct xreal_air_hmd *hmd = U_DEVICE_ALLOCATE(struct xreal_air_hmd, flags, 1, 0);
+	struct xreal_air_hmd *hmd = U_DEVICE_ALLOCATE(struct xreal_air_hmd, flags, 2, 0);
 	int ret;
 
 	hmd->log_level = log_level;
@@ -1666,13 +1656,13 @@ xreal_air_hmd_create_device(struct os_hid_device *sensor_device,
 	hmd->base.update_inputs = xreal_air_hmd_update_inputs;
 	hmd->base.get_tracked_pose = xreal_air_hmd_get_tracked_pose;
 	hmd->base.get_view_poses = u_device_get_view_poses;
-	hmd->base.get_presence = xreal_air_hmd_get_presence;
 	hmd->base.get_compositor_info = xreal_air_hmd_get_compositor_info;
 	hmd->base.compute_distortion = u_distortion_mesh_none;
 	hmd->base.destroy = xreal_air_hmd_destroy;
 	hmd->base.name = XRT_DEVICE_GENERIC_HMD;
 	hmd->base.device_type = XRT_DEVICE_TYPE_HMD;
 	hmd->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
+	hmd->base.inputs[1].name = XRT_INPUT_GENERIC_HEAD_DETECT;
 	hmd->base.supported.orientation_tracking = true;
 	hmd->base.supported.position_tracking = false;
 	// Report the panels' rolling-scanout characteristics so the compositor can apply

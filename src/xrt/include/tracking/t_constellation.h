@@ -22,6 +22,14 @@ typedef int8_t t_constellation_led_id_it;
 #define XRT_CONSTELLATION_MAX_BLOBS_PER_FRAME 250
 #define XRT_CONSTELLATION_MAX_DEVICES 4
 
+/*!
+ * The maximum number of LEDs that a single device can have.
+ *
+ * This is a hard limit since we use some bitfields to track LEDs in the pose optimization.
+ * If this ever needs to be raised, you need to go update pose_optimize.cpp to use some other data type.
+ */
+#define XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE 64
+
 #define XRT_CONSTELLATION_INVALID_DEVICE_ID -1
 #define XRT_CONSTELLATION_INVALID_LED_ID -1
 
@@ -255,6 +263,18 @@ struct t_constellation_tracker_led
 	t_constellation_led_id_it id;
 };
 
+struct t_constellation_tracker_led_model_match_parameters
+{
+	//! The minimum number of LEDs required to accept a brute-force solve without a prior.
+	uint32_t min_leds_for_correspondence_search_without_prior;
+	/*!
+	 * The minimum number of LEDs required to accept a brute-force solve with a prior that said solve agrees with.
+	 * If the solve has this many LEDs, but it doesn't agree with the prior, then the solve is only accepted if it
+	 * has @ref min_leds_for_correspondence_search_without_prior LEDs matched.
+	 */
+	uint32_t min_leds_for_correspondence_search_with_prior;
+};
+
 /*!
  * @interface t_constellation_tracker_led_model
  *
@@ -268,6 +288,9 @@ struct t_constellation_tracker_led_model
 	struct t_constellation_tracker_led *leds;
 	//! The number of LEDs in this model.
 	size_t led_count;
+
+	//! The match parameters to tweak how the tracker works.
+	struct t_constellation_tracker_led_model_match_parameters match_parameters;
 
 	/*!
 	 * A function to compute whether a given LED is visible from a given position. This is used
@@ -302,6 +325,16 @@ t_constellation_tracker_led_model_compute_led_visibility(struct t_constellation_
 }
 
 
+struct t_constellation_tracker_sample_metrics
+{
+	//! The amount of blobs that were matched
+	uint32_t matched_blob_count;
+	//! The amount of LEDs that should be visible
+	uint32_t visible_led_count;
+	//! The reprojection error of the solve's LEDs to the blobs, in pixels.
+	double reprojection_error;
+};
+
 struct t_constellation_tracker_sample
 {
 	//! The time the original blobservation was made.
@@ -314,6 +347,8 @@ struct t_constellation_tracker_sample
 	size_t camera_index;
 	//! Average brightness of the detected blobs, from 0 (black) to 1 (pure white).
 	float average_brightness;
+	//! Metrics about the sample, such as reprojection error and matched LED count.
+	struct t_constellation_tracker_sample_metrics metrics;
 };
 
 /*!

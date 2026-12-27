@@ -8,6 +8,8 @@ set(tests
     tests_deque
     tests_generic_callbacks
     tests_glue_device
+    tests_glue_frameserver
+    tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
     tests_imu_3dof_gyro_bias
@@ -33,7 +35,13 @@ if(XRT_HAVE_D3D12)
 	list(APPEND tests tests_aux_d3d_d3d12 tests_comp_client_d3d12)
 endif()
 if(XRT_HAVE_VULKAN)
-	list(APPEND tests tests_comp_client_vulkan tests_uv_to_tangent)
+	list(
+		APPEND
+		tests
+		tests_comp_client_vulkan
+		tests_uv_to_tangent
+		tests_render_pipeline_cache
+		)
 endif()
 if(XRT_FEATURE_OPENXR)
 	list(APPEND tests tests_input_transform tests_oxr_client_device)
@@ -55,6 +63,9 @@ if(XRT_BUILD_DRIVER_XREAL_AIR)
 	     tests_xreal_air_gyro_bias_store tests_xreal_air_slam tests_xreal_air_flight
 	     )
 endif()
+if(TARGET ipc_server)
+	list(APPEND tests tests_ipc_thread_shutdown)
+endif()
 
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
@@ -68,11 +79,13 @@ endforeach()
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
 target_link_libraries(tests_imu_3dof_gyro_bias PRIVATE aux_math)
 target_link_libraries(tests_lowpass_float PRIVATE aux_math)
 target_link_libraries(tests_lowpass_integer PRIVATE aux_math)
-target_link_libraries(tests_quatexpmap PRIVATE aux_math)
+target_link_libraries(tests_quatexpmap PRIVATE xrt-external-tinyceres aux_math)
 target_link_libraries(tests_rational PRIVATE aux_math)
 target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_pose PRIVATE aux_math)
@@ -116,7 +129,21 @@ if(XRT_HAVE_VULKAN)
 	target_link_libraries(
 		tests_comp_client_vulkan PRIVATE comp_client comp_mock comp_util aux_vk
 		)
-	target_link_libraries(tests_uv_to_tangent PRIVATE comp_render)
+	target_link_libraries(tests_uv_to_tangent PRIVATE aux_render)
+	target_link_libraries(
+		tests_render_pipeline_cache
+		PRIVATE
+			aux_render_cache
+			comp_util
+			aux_vk
+			aux_shaders
+			xrt-interfaces
+		)
+	get_target_property(_aux_shaders_binary_dir aux_shaders BINARY_DIR)
+	target_include_directories(
+		tests_render_pipeline_cache SYSTEM PRIVATE ${_aux_shaders_binary_dir}
+		)
+	add_dependencies(tests_render_pipeline_cache aux_shaders render_shader_specialization)
 endif()
 
 if(XRT_FEATURE_OPENXR)
@@ -175,3 +202,12 @@ target_sources(
 			      ${PROJECT_SOURCE_DIR}/src/xrt/auxiliary/tracking/t_plane_detections.c
 	)
 target_link_libraries(tests_t_plane PRIVATE aux_math xrt-interfaces)
+
+if(TARGET ipc_server)
+	target_sources(
+		tests_ipc_thread_shutdown
+		PRIVATE ../src/xrt/ipc/server/ipc_server_thread_shutdown.c
+		)
+	target_link_libraries(tests_ipc_thread_shutdown PRIVATE ipc_shared aux_os base)
+	set_tests_properties(tests_ipc_thread_shutdown PROPERTIES TIMEOUT 10)
+endif()

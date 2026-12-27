@@ -1,4 +1,5 @@
 // Copyright 2019-2025, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -12,6 +13,7 @@
 
 #include "util/u_device.h"
 #include "util/u_debug.h"
+#include "util/u_device_id.h"
 #include "util/u_device_ni.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
@@ -218,24 +220,25 @@ u_device_setup_one_eye(struct xrt_device *xdev, const struct u_device_simple_inf
 bool
 u_device_setup_split_side_by_side(struct xrt_device *xdev, const struct u_device_simple_info *info)
 {
+	const uint32_t view_count = xdev->hmd->view_count;
+
 	// 1 or 2 views supported.
-	assert(xdev->hmd->view_count > 0);
-	assert(xdev->hmd->view_count <= 2);
-	assert(xdev->hmd->view_count <= XRT_MAX_VIEWS);
+	if (view_count == 0 || view_count > XRT_MAX_VIEWS) {
+		U_LOG_E("view count '%u' not supported", view_count);
+		return false;
+	}
 
-	uint32_t view_count = xdev->hmd->view_count;
+	const uint32_t w_pixels = info->display.w_pixels / view_count;
+	const uint32_t h_pixels = info->display.h_pixels;
+	const float w_meters = info->display.w_meters / view_count;
+	const float h_meters = info->display.h_meters;
 
-	uint32_t w_pixels = info->display.w_pixels / view_count;
-	uint32_t h_pixels = info->display.h_pixels;
-	float w_meters = info->display.w_meters / view_count;
-	float h_meters = info->display.h_meters;
-
-	float lens_center_x_meters[2] = {
+	const float lens_center_x_meters[2] = {
 	    w_meters - info->lens_horizontal_separation_meters / 2.0f,
 	    info->lens_horizontal_separation_meters / 2.0f,
 	};
 
-	float lens_center_y_meters[2] = {
+	const float lens_center_y_meters[2] = {
 	    info->lens_vertical_position_meters,
 	    info->lens_vertical_position_meters,
 	};
@@ -263,14 +266,12 @@ u_device_setup_split_side_by_side(struct xrt_device *xdev, const struct u_device
 		xdev->hmd->views[i].rot = u_device_rotation_ident;
 	}
 
-	{
-		/* right eye */
-		if (!math_compute_fovs(w_meters, lens_center_x_meters[view_count - 1], info->fov[view_count - 1],
-		                       h_meters, lens_center_y_meters[view_count - 1], 0,
-		                       &xdev->hmd->distortion.fov[view_count - 1])) {
-			return false;
-		}
+	/* right eye */
+	if (!math_compute_fovs(w_meters, lens_center_x_meters[view_count - 1], info->fov[view_count - 1], h_meters,
+	                       lens_center_y_meters[view_count - 1], 0, &xdev->hmd->distortion.fov[view_count - 1])) {
+		return false;
 	}
+
 	if (view_count == 2) {
 		/* left eye - mirroring right eye */
 		xdev->hmd->distortion.fov[0].angle_up = xdev->hmd->distortion.fov[1].angle_up;
@@ -310,6 +311,8 @@ u_device_allocate(enum u_device_alloc_flags flags, size_t size, size_t input_cou
 	// Do the allocation
 	char *ptr = U_TYPED_ARRAY_CALLOC(char, total_size);
 	struct xrt_device *xdev = (struct xrt_device *)ptr;
+
+	u_device_id_assign(xdev);
 
 	if (input_count > 0) {
 		xdev->input_count = input_count;
@@ -596,6 +599,10 @@ u_device_populate_function_pointers(struct xrt_device *xdev,
                                     u_device_get_tracked_pose_function_t get_tracked_pose_fn,
                                     u_device_destroy_function_t destroy_fn)
 {
+	if (xdev->id.val == 0) {
+		u_device_id_assign(xdev);
+	}
+
 	if (get_tracked_pose_fn == NULL) {
 		U_LOG_E("Got get_tracked_pose_fn == NULL!");
 		assert(get_tracked_pose_fn != NULL);
@@ -628,7 +635,6 @@ u_device_populate_function_pointers(struct xrt_device *xdev,
 	xdev->set_body_tracking_calibration_override_meta = u_device_ni_set_body_tracking_calibration_override_meta;
 	xdev->set_output = u_device_ni_set_output;
 	xdev->get_output_limits = u_device_ni_get_output_limits;
-	xdev->get_presence = u_device_ni_get_presence;
 	xdev->begin_plane_detection_ext = u_device_ni_begin_plane_detection_ext;
 	xdev->destroy_plane_detection_ext = u_device_ni_destroy_plane_detection_ext;
 	xdev->get_plane_detection_state_ext = u_device_ni_get_plane_detection_state_ext;
@@ -643,6 +649,7 @@ u_device_populate_function_pointers(struct xrt_device *xdev,
 	xdev->get_compositor_info = u_device_ni_get_compositor_info;
 	xdev->begin_feature = u_device_ni_begin_feature;
 	xdev->end_feature = u_device_ni_end_feature;
+	xdev->notify_chirality = u_device_ni_notify_chirality;
 
 	/*
 	 * Same as above, but have default implementation that must available.

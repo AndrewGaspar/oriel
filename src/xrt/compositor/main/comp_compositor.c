@@ -135,6 +135,9 @@ compositor_init_swapchain(struct comp_compositor *c);
 static bool
 compositor_init_renderer(struct comp_compositor *c);
 
+static void
+compositor_session_cleanup(struct comp_compositor *c);
+
 static xrt_result_t
 compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_session_info *info)
 {
@@ -147,8 +150,7 @@ compositor_begin_session(struct xrt_compositor *xc, const struct xrt_begin_sessi
 		    !compositor_init_swapchain(c) ||
 		    !compositor_init_renderer(c)) {
 			COMP_ERROR(c, "Failed to init compositor %p", (void *)c);
-			c->base.base.base.destroy(&c->base.base.base);
-
+			compositor_session_cleanup(c);
 			return XRT_ERROR_VULKAN;
 		}
 		comp_target_set_title(c->target, WINDOW_TITLE);
@@ -165,6 +167,14 @@ compositor_end_session(struct xrt_compositor *xc)
 	struct comp_compositor *c = comp_compositor(xc);
 	COMP_DEBUG(c, "END_SESSION");
 
+	compositor_session_cleanup(c);
+
+	return XRT_SUCCESS;
+}
+
+static void
+compositor_session_cleanup(struct comp_compositor *c)
+{
 	if (c->deferred_surface) {
 		// Make sure we don't have anything to destroy.
 		comp_swapchain_shared_garbage_collect(&c->base.cscs);
@@ -174,8 +184,6 @@ compositor_end_session(struct xrt_compositor *xc)
 #endif
 		comp_target_destroy(&c->target);
 	}
-
-	return XRT_SUCCESS;
 }
 
 static xrt_result_t
@@ -520,8 +528,14 @@ static const char *instance_extensions_common[] = {
 };
 
 static const char *optional_instance_extensions[] = {
+#ifdef VK_KHR_get_surface_capabilities2
+    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+#endif
 #ifdef VK_EXT_swapchain_colorspace
     VK_EXT_SWAPCHAIN_COLORSPACE_EXTENSION_NAME,
+#endif
+#ifdef VK_KHR_get_surface_capabilities2
+    VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
 #endif
 #ifdef VK_EXT_display_surface_counter
     VK_EXT_DISPLAY_SURFACE_COUNTER_EXTENSION_NAME,
@@ -593,8 +607,14 @@ static const char *optional_device_extensions[] = {
 #ifdef VK_KHR_present_id
     VK_KHR_PRESENT_ID_EXTENSION_NAME,
 #endif
+#ifdef VK_KHR_present_id2
+    VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
+#endif
 #ifdef VK_KHR_present_wait
     VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
+#endif
+#ifdef VK_KHR_present_wait2
+    VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME,
 #endif
 #ifdef VK_KHR_format_feature_flags2
     VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME,
@@ -617,6 +637,9 @@ static const char *optional_device_extensions[] = {
 #ifdef VK_EXT_calibrated_timestamps
     VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
 #endif
+#ifdef VK_KHR_calibrated_timestamps
+    VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+#endif
 #ifdef VK_EXT_robustness2
     VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
 #endif
@@ -625,6 +648,9 @@ static const char *optional_device_extensions[] = {
 #endif
 #ifdef VK_KHR_synchronization2
     VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+#endif
+#ifdef VK_KHR_shared_presentable_image
+    VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME,
 #endif
 };
 
@@ -635,8 +661,7 @@ select_instances_extensions(struct comp_compositor *c,
 {
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	if (!comp_window_peek_get_vk_instance_exts(required_builder)) {
-		COMP_ERROR(c, "Failed to get required vulkan instance extensions for peek window.");
-		return false;
+		COMP_WARN(c, "Failed to get vulkan instance extensions for peek window.");
 	}
 #endif
 	return true;
@@ -1214,6 +1239,11 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	sys_info->view_types[0] = c->view_configs[0].view_type;
 	c->view_config_count = sys_info->view_type_count = 1; // Only one view config for now.
 
+	if (c->settings.use_compute && // Only compute for now.
+	    view_type == XRT_VIEW_TYPE_STEREO) {
+		sys_info->supports_emulated_quad_views_with_inset = true;
+	}
+
 	// If we can add e.g. video pass-through capabilities, we may need to change (augment) this list.
 	// Just copying it directly right now.
 	assert(xdev->hmd->blend_mode_count <= XRT_MAX_DEVICE_BLEND_MODES);
@@ -1283,7 +1313,7 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 		}
 	}
 
-	xret = comp_multi_create_system_compositor(&c->base.base, c->xdev, upaf, compositor_get_view_config, sys_info,
+	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
 	                                           !c->deferred_surface, out_xsysc);
 	if (xret == XRT_SUCCESS) {
 		return xret;

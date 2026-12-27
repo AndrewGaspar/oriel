@@ -1,5 +1,5 @@
 # Copyright 2019-2024, Collabora, Ltd.
-# Copyright 2025, NVIDIA CORPORATION.
+# Copyright 2025-2026, NVIDIA CORPORATION.
 # SPDX-License-Identifier: BSL-1.0
 
 ##
@@ -32,7 +32,8 @@ target_link_libraries(
 		aux_os
 		aux_vk
 		comp_util
-		comp_render
+		aux_render
+		aux_render_cache
 	)
 
 if(XRT_HAVE_XCB)

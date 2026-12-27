@@ -91,18 +91,17 @@ using unique_string_list =
     std::unique_ptr<u_extension_list, xrt::deleters::ptr_ptr_deleter<u_extension_list, &u_extension_list_destroy>>;
 
 static void
-xrt_comp_vk_destroy(struct xrt_compositor_vk **ptr_xcvk)
+xrt_comp_vk_destroy(struct xrt_compositor **ptr_xc)
 {
-	if (!ptr_xcvk) {
+	if (!ptr_xc) {
 		return;
 	}
-	xrt_compositor *xc = &(*ptr_xcvk)->base;
+	xrt_compositor *xc = *ptr_xc;
 	xrt_comp_destroy(&xc);
 }
 
 using unique_compositor_vk =
-    std::unique_ptr<struct xrt_compositor_vk,
-                    xrt::deleters::ptr_ptr_deleter<struct xrt_compositor_vk, &xrt_comp_vk_destroy>>;
+    std::unique_ptr<struct xrt_compositor, xrt::deleters::ptr_ptr_deleter<struct xrt_compositor, &xrt_comp_vk_destroy>>;
 
 static bool
 has_swapchain_format(const struct xrt_compositor *xc, int64_t format)
@@ -138,27 +137,31 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 
 	unique_string_list optional_device_extension_list{u_extension_list_create()};
 
-	comp_vulkan_arguments args{VK_MAKE_VERSION(1, 0, 0),
-	                           vkGetInstanceProcAddr,
-	                           required_instance_ext_list.get(),
-	                           optional_instance_ext_list.get(),
-	                           required_device_extension_list.get(),
-	                           optional_device_extension_list.get(),
-	                           U_LOGGING_TRACE,
-	                           false /* only_compute_queue */,
-	                           true /*timeline_semaphore*/,
-	                           -1,
-	                           -1};
+	comp_vulkan_arguments args{
+	    VK_MAKE_VERSION(1, 0, 0),
+	    vkGetInstanceProcAddr,
+	    required_instance_ext_list.get(),
+	    optional_instance_ext_list.get(),
+	    required_device_extension_list.get(),
+	    optional_device_extension_list.get(),
+	    U_LOGGING_TRACE,
+	    false /* only_compute_queue */,
+	    true /*timeline_semaphore*/,
+	    -1,
+	    false,
+	    xrt_uuid_t{},
+	    -1,
+	};
 	vk_bundle vk_bundle_storage{};
 	vk_bundle *vk = &vk_bundle_storage;
 	comp_vulkan_results results{};
 	REQUIRE(comp_vulkan_init_bundle(vk, &args, &results));
-	struct xrt_compositor_vk *xcvk = xrt_gfx_vk_provider_create( //
-	    xcn,                                                     //
-	    vk->instance,                                            //
-	    vkGetInstanceProcAddr,                                   //
-	    vk->physical_device,                                     //
-	    NULL,                                                    // compositor_deviceUUID
+	struct xrt_compositor *xcvk = xrt_gfx_vk_provider_create( //
+	    xcn,                                                  //
+	    vk->instance,                                         //
+	    vkGetInstanceProcAddr,                                //
+	    vk->physical_device,                                  //
+	    NULL,                                                 // compositor_deviceUUID
 	    vk->device,
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)          //
 	    vk->external.fence_sync_fd,              //
@@ -177,7 +180,7 @@ TEST_CASE("client_compositor", "[.][needgpu]")
 	    false,                         // renderdoc_enabled
 	    vk->main_queue->family_index,  //
 	    vk->main_queue->index);
-	struct xrt_compositor *xc = &xcvk->base;
+	struct xrt_compositor *xc = xcvk;
 
 	SECTION("CreateSwapchain calls native create")
 	{
@@ -285,6 +288,8 @@ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
 	                           false /* only_compute_queue */,
 	                           true /*timeline_semaphore*/,
 	                           -1,
+	                           false,
+	                           xrt_uuid_t{},
 	                           -1};
 	vk_bundle vk_bundle_storage{};
 	vk_bundle *vk = &vk_bundle_storage;
@@ -367,12 +372,12 @@ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
 		    return XRT_SUCCESS;
 	    };
 
-	struct xrt_compositor_vk *xcvk = xrt_gfx_vk_provider_create( //
-	    xcn,                                                     //
-	    vk->instance,                                            //
-	    vkGetInstanceProcAddr,                                   //
-	    vk->physical_device,                                     //
-	    &other_device_uuid,                                      // compositor_deviceUUID
+	struct xrt_compositor *xcvk = xrt_gfx_vk_provider_create( //
+	    xcn,                                                  //
+	    vk->instance,                                         //
+	    vkGetInstanceProcAddr,                                //
+	    vk->physical_device,                                  //
+	    &other_device_uuid,                                   // compositor_deviceUUID
 	    vk->device,
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)          //
 	    vk->external.fence_sync_fd,              //
@@ -392,7 +397,7 @@ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
 	    vk->main_queue->family_index,  //
 	    vk->main_queue->index);
 	REQUIRE(xcvk != nullptr);
-	struct xrt_compositor *xc = &xcvk->base;
+	struct xrt_compositor *xc = xcvk;
 	REQUIRE(has_swapchain_format(xc, VK_FORMAT_D32_SFLOAT_S8_UINT));
 
 	xrt_swapchain_create_info xsci{};
@@ -486,7 +491,7 @@ TEST_CASE("cross-device client-local D32S8", "[.][needgpu]")
 	    vk->main_queue->family_index,  //
 	    vk->main_queue->index);
 	REQUIRE(xcvk != nullptr);
-	xc = &xcvk->base;
+	xc = xcvk;
 	CHECK_FALSE(has_swapchain_format(xc, VK_FORMAT_D32_SFLOAT_S8_UINT));
 	xrt_comp_destroy(&xc);
 	xrt_comp_native_destroy(&xcn);

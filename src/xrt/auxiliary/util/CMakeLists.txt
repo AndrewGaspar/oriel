@@ -21,6 +21,10 @@ add_library(
 	u_autoexpgain.h
 	u_bitwise.c
 	u_bitwise.h
+	u_body_tracker.c
+	u_body_tracker.h
+	u_body_tracker_ni.c
+	u_body_tracker_ni.h
 	u_builder_helpers.c
 	u_builder_helpers.h
 	u_builder_search.c
@@ -33,12 +37,15 @@ add_library(
 	u_deque.h
 	u_device.c
 	u_device.h
+	u_device_id.c
+	u_device_id.h
 	u_device_ni.c
 	u_device_ni.h
 	u_distortion.c
 	u_distortion.h
 	u_distortion_mesh.c
 	u_distortion_mesh.h
+	u_distortion_mesh_rift.c
 	u_documentation.h
 	u_file.c
 	u_file.cpp
@@ -47,6 +54,10 @@ add_library(
 	u_format.h
 	u_frame.c
 	u_frame.h
+	u_frameserver.c
+	u_frameserver.h
+	u_frameserver_ni.c
+	u_frameserver_ni.h
 	u_future.h
 	u_future.cpp
 	u_generic_callbacks.hpp
@@ -90,9 +101,15 @@ add_library(
 	u_prober.h
 	u_resampler.c
 	u_resampler.h
+	u_str_to_enum.c
+	u_str_to_enum.h
 	u_extension_list.cpp
 	u_extension_list.h
 	u_extension_list.hpp
+	u_system_devices.c
+	u_system_devices.h
+	u_system_devices_ni.c
+	u_system_devices_ni.h
 	u_system_helpers.c
 	u_system_helpers.h
 	u_template_historybuf.hpp
@@ -128,7 +145,6 @@ target_link_libraries(
 		xrt-external-metrics
 		xrt-external-bcdec
 		aux-includes
-		aux_generated_bindings_helpers
 		aux_os
 		aux_math
 	)

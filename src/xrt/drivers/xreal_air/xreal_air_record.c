@@ -770,7 +770,7 @@ static void *
 writer_thread(void *ptr)
 {
 	struct xreal_air_record *r = (struct xreal_air_record *)ptr;
-	os_thread_helper_name(&r->oth, "XREAL Air Record");
+	os_thread_name_self("XREAL Air Record");
 
 	os_thread_helper_lock(&r->oth);
 	while (true) {

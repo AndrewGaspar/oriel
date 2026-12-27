@@ -99,7 +99,7 @@ writer_thread(void *ptr)
 {
 	struct xreal_air_imu_dump *d = (struct xreal_air_imu_dump *)ptr;
 
-	os_thread_helper_name(&d->oth, "Xreal Air IMU dump");
+	os_thread_name_self("Xreal Air IMU dump");
 
 	os_thread_helper_lock(&d->oth);
 	while (os_thread_helper_is_running_locked(&d->oth)) {

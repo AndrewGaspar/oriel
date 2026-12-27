@@ -978,7 +978,7 @@ static void *
 tracker_thread(void *ptr)
 {
 	struct xreal_air_slam *s = (struct xreal_air_slam *)ptr;
-	os_thread_helper_name(&s->oth, "XREAL Air SLAM");
+	os_thread_name_self("XREAL Air SLAM");
 	apply_cpu_affinity(s);
 
 	struct xrt_imu_sample batch[IMU_BATCH];
@@ -1041,7 +1041,7 @@ tracker_thread(void *ptr)
 
 		// May block while Basalt's IMU queue is full, which only stalls this thread.
 		for (uint32_t i = 0; i < n && sinks != NULL; i++) {
-			xrt_sink_push_imu(sinks->imu, &batch[i]);
+			xrt_sink_push_imu(sinks->imus[0], &batch[i]);
 		}
 
 		os_thread_helper_lock(&s->oth);

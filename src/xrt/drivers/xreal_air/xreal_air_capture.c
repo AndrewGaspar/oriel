@@ -491,7 +491,7 @@ static void *
 open_thread(void *ptr)
 {
 	struct xreal_air_capture *cap = (struct xreal_air_capture *)ptr;
-	os_thread_helper_name(&cap->oth, "XREAL Air Camera Open");
+	os_thread_name_self("XREAL Air Camera Open");
 
 	const char *forced = debug_get_option_xreal_air_camera_device();
 

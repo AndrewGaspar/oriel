@@ -36,7 +36,7 @@ DEBUG_GET_ONCE_LOG_OPTION(led_sync_refinement_log, "T_LED_SYNC_REFINEMENT_LOG", 
 static time_duration_ns
 change_good_cutoff(struct t_led_sync_refinement *refinement)
 {
-	return MIN(refinement->current_blink_duration_ns, refinement->exposure_time_ns) / 20;
+	return MIN(refinement->current_blink_duration_ns, refinement->exposure_time_ns) / 50;
 }
 
 //! The amount of frames since the sample was applied to the controller
@@ -48,21 +48,49 @@ frames_since_sample_apply(struct t_led_sync_refinement *refinement, timepoint_ns
 
 static void
 set_offset_duration(struct t_led_sync_refinement *refinement,
+                    time_duration_ns latency_offset_ns,
                     time_duration_ns fudge_offset_ns,
                     time_duration_ns blink_duration_ns)
 {
-	refinement->current_offset_ns = fudge_offset_ns;
+	refinement->current_latency_offset_ns = latency_offset_ns;
+	refinement->current_blink_fudge_ns = fudge_offset_ns;
 	refinement->current_blink_duration_ns = blink_duration_ns;
 
 	refinement->has_sample_for_driver = true;
 	refinement->sample_applied = false;
 	refinement->sample_for_driver = XRT_C11_COMPOUND(struct t_led_sync_sample){
+	    .timestamp.device_host_latency_ns = latency_offset_ns,
+	    .timestamp_mode = T_LED_SYNC_SAMPLE_TIMESTAMP_MODE_DEVICE_HOST_LATENCY,
 	    .fudge_offset_ns = fudge_offset_ns,
 	    .blink_duration_ns = blink_duration_ns,
 	};
 
-	LOG_TRACE(refinement, "Setting offset to %" PRId64 "ns and blink duration to %" PRId64 "ns", fudge_offset_ns,
-	          blink_duration_ns);
+	// If we're doing optical driven offset and have a saved offset, use that mode.
+	if ((refinement->options.flags & T_LED_SYNC_REFINEMENT_FLAGS_OPTICAL_DRIVEN_OFFSET) != 0 &&
+	    refinement->optical_driven_offset.has_saved_offset) {
+		refinement->sample_for_driver.timestamp_mode =
+		    T_LED_SYNC_SAMPLE_TIMESTAMP_MODE_HOST_DEVICE_CLOCK_OFFSET;
+		refinement->sample_for_driver.timestamp.host_device_clock_offset_ns =
+		    refinement->optical_driven_offset.saved_offset + latency_offset_ns;
+	}
+
+	LOG_TRACE(refinement,
+	          "Setting offset to %" PRId64 "ns with fudge %" PRId64 "ns and blink duration to %" PRId64 "ns",
+	          latency_offset_ns, fudge_offset_ns, blink_duration_ns);
+}
+
+static void
+set_centered_duration(struct t_led_sync_refinement *refinement, time_duration_ns blink_duration_ns)
+{
+	// Find the latency offset, the offset needing to be applied to get blink start to line up with exposure
+	// start, this is the transfer latency from the controller->host.
+	time_duration_ns new_latency_offset_ns = refinement->found_left_edge_ns;
+
+	// Set the offset so that the center of the blink is at the center of the exposure, since latency and
+	// fudge offset are added together.
+	time_duration_ns new_fudge_offset_ns = (refinement->exposure_time_ns / 2) - (blink_duration_ns / 2);
+
+	set_offset_duration(refinement, new_latency_offset_ns, new_fudge_offset_ns, blink_duration_ns);
 }
 
 //! Gets the period to iterate over when searching for a latency offset.
@@ -84,6 +112,16 @@ get_search_period_locked(struct t_led_sync_refinement *refinement)
 	}
 }
 
+static time_duration_ns
+max_right_edge(struct t_led_sync_refinement *refinement)
+{
+	if ((refinement->options.flags & T_LED_SYNC_REFINEMENT_FLAGS_HAS_LATENCY_CAP) != 0) {
+		return refinement->options.latency_cap_ns;
+	} else {
+		return refinement->exposure_interval_ns - refinement->current_blink_duration_ns;
+	}
+}
+
 static void
 set_phase_locked(struct t_led_sync_refinement *refinement, enum t_led_sync_phase new_phase)
 {
@@ -96,16 +134,27 @@ set_phase_locked(struct t_led_sync_refinement *refinement, enum t_led_sync_phase
 		refinement->found_left_edge_ns = -1;
 		refinement->found_right_edge_ns = -1;
 
-		set_offset_duration(refinement, 0, refinement->current_blink_duration_ns);
+		refinement->current_blink_duration_ns = refinement->options.initial_blink_duration_ns;
+
+		refinement->optical_driven_offset.has_saved_offset = false;
+
+		set_offset_duration(refinement, 0, 0, refinement->current_blink_duration_ns);
+
 		break;
 	}
 	case T_LED_SYNC_SEARCH_PHASE_FIND_RIGHT_EDGE: {
+		// If we're doing clock driven offset
+		if (refinement->options.flags & T_LED_SYNC_REFINEMENT_FLAGS_OPTICAL_DRIVEN_OFFSET) {
+			refinement->optical_driven_offset.has_saved_offset = true;
+			refinement->optical_driven_offset.saved_offset =
+			    refinement->optical_driven_offset.driver_host_device_clock_offset_ns;
+		}
+
 		// Left bound is the current offset
-		refinement->binary_search_state.left_bound_ns = refinement->current_offset_ns;
+		refinement->binary_search_state.left_bound_ns = refinement->current_blink_fudge_ns;
 		// Right bound is the start of the next exposure minus the blink duration, we don't want to blink into
 		// the next frame, rather start at zero, since latency will always be >0.
-		refinement->binary_search_state.right_bound_ns =
-		    refinement->exposure_interval_ns - refinement->current_blink_duration_ns;
+		refinement->binary_search_state.right_bound_ns = max_right_edge(refinement);
 
 		LOG_DEBUG(refinement,
 		          "Starting binary search for right edge, left bound at: %" PRId64
@@ -116,7 +165,7 @@ set_phase_locked(struct t_led_sync_refinement *refinement, enum t_led_sync_phase
 		time_duration_ns new_offset_ns =
 		    (refinement->binary_search_state.right_bound_ns + refinement->binary_search_state.left_bound_ns) /
 		    2;
-		set_offset_duration(refinement, new_offset_ns, refinement->current_blink_duration_ns);
+		set_offset_duration(refinement, 0, new_offset_ns, refinement->current_blink_duration_ns);
 
 		break;
 	}
@@ -135,7 +184,20 @@ set_phase_locked(struct t_led_sync_refinement *refinement, enum t_led_sync_phase
 		time_duration_ns new_offset_ns =
 		    (refinement->binary_search_state.right_bound_ns + refinement->binary_search_state.left_bound_ns) /
 		    2;
-		set_offset_duration(refinement, new_offset_ns, refinement->current_blink_duration_ns);
+		set_offset_duration(refinement, 0, new_offset_ns, refinement->current_blink_duration_ns);
+
+		break;
+	}
+	case T_LED_SYNC_SEARCH_PHASE_REFINE_BLINK_DURATION: {
+		// We should have both edges by now
+		assert(refinement->found_right_edge_ns > -1);
+		assert(refinement->found_left_edge_ns > -1);
+
+		set_centered_duration(refinement, refinement->current_blink_duration_ns);
+
+		refinement->blink_time_refinement_state.backing_off = false;
+		refinement->blink_time_refinement_state.last_good_blink_duration_ns =
+		    refinement->current_blink_duration_ns;
 
 		break;
 	}
@@ -144,13 +206,9 @@ set_phase_locked(struct t_led_sync_refinement *refinement, enum t_led_sync_phase
 		assert(refinement->found_right_edge_ns > -1);
 		assert(refinement->found_left_edge_ns > -1);
 
-		// Set the offset so that the center of the blink is at the center of the exposure
-		time_duration_ns new_offset_ns =
-		    ((refinement->found_left_edge_ns + refinement->found_right_edge_ns) / 2) -
-		    (refinement->current_blink_duration_ns / 2);
-		set_offset_duration(refinement, new_offset_ns, refinement->current_blink_duration_ns);
+		set_centered_duration(refinement, refinement->current_blink_duration_ns);
 
-		LOG_DEBUG(refinement, "Maintaining offset at: %" PRId64 "ns", refinement->current_offset_ns);
+		LOG_DEBUG(refinement, "Maintaining offset at: %" PRId64 "ns", refinement->current_latency_offset_ns);
 
 		break;
 	}
@@ -163,12 +221,14 @@ handle_find_initial_offset(struct t_led_sync_refinement *refinement)
 {
 	if (refinement->frames_since_last_visually_seen > MAX_SAMPLE_LATENCY) {
 		const time_duration_ns search_period_ns = get_search_period_locked(refinement);
-		const time_duration_ns new_offset_ns =
-		    (refinement->current_offset_ns + search_period_ns) % refinement->exposure_interval_ns;
+		const time_duration_ns new_fudge_offset_ns =
+		    (refinement->current_blink_fudge_ns + search_period_ns) % max_right_edge(refinement);
 
-		LOG_DEBUG(refinement, "Device hasn't been seen, trying offset: %" PRId64 "ns", new_offset_ns);
+		LOG_DEBUG(refinement, "Device hasn't been seen, trying offset: %" PRId64 "ns", new_fudge_offset_ns);
 
-		set_offset_duration(refinement, new_offset_ns, refinement->current_blink_duration_ns);
+		// Scan the fudge offset around instead of latency, so latency isn't jumping around at random and
+		// confusing time conversion math.
+		set_offset_duration(refinement, 0, new_fudge_offset_ns, refinement->current_blink_duration_ns);
 	} else {
 		LOG_DEBUG(refinement, "Device has been seen, moving to find edge phases");
 
@@ -187,37 +247,37 @@ handle_find_right_edge(struct t_led_sync_refinement *refinement)
 		          refinement->frames_since_last_visually_seen);
 
 		// We didn't see the device
-		refinement->binary_search_state.right_bound_ns = refinement->current_offset_ns;
+		refinement->binary_search_state.right_bound_ns = refinement->current_blink_fudge_ns;
 
 		time_duration_ns new_offset_ns =
 		    (refinement->binary_search_state.left_bound_ns + refinement->binary_search_state.right_bound_ns) /
 		    2;
 
-		set_offset_duration(refinement, new_offset_ns, refinement->current_blink_duration_ns);
+		set_offset_duration(refinement, 0, new_offset_ns, refinement->current_blink_duration_ns);
 
 	} else {
 		LOG_DEBUG(refinement, "Device has been seen, advancing binary search with right side closer");
 
 		// We saw the device
-		refinement->binary_search_state.left_bound_ns = refinement->current_offset_ns;
+		refinement->binary_search_state.left_bound_ns = refinement->current_blink_fudge_ns;
 
 		time_duration_ns new_offset_ns =
 		    (refinement->binary_search_state.left_bound_ns + refinement->binary_search_state.right_bound_ns) /
 		    2;
 
-		set_offset_duration(refinement, new_offset_ns, refinement->current_blink_duration_ns);
+		set_offset_duration(refinement, 0, new_offset_ns, refinement->current_blink_duration_ns);
 	}
 
 	bool done = refinement->binary_search_state.right_bound_ns - refinement->binary_search_state.left_bound_ns <
 	            change_good_cutoff(refinement);
 	if (done) {
 		// We found a good enough offset for the right edge, move on to finding the left edge.
-		refinement->found_right_edge_ns = refinement->current_offset_ns;
+		refinement->found_right_edge_ns = refinement->current_blink_fudge_ns;
 
 		LOG_DEBUG(refinement,
 		          "Found right edge at offset: %" PRId64 "ns. Difference %" PRId64
 		          "ns was lower than cutoff %" PRId64 "ns, moving to find left edge phase",
-		          refinement->current_offset_ns,
+		          refinement->current_blink_fudge_ns,
 		          refinement->binary_search_state.right_bound_ns -
 		              refinement->binary_search_state.left_bound_ns,
 		          change_good_cutoff(refinement));
@@ -237,26 +297,26 @@ handle_find_left_edge(struct t_led_sync_refinement *refinement)
 
 		// We didn't see the device
 		refinement->binary_search_state.left_bound_ns =
-		    refinement->current_offset_ns + refinement->current_blink_duration_ns;
+		    refinement->current_blink_fudge_ns + refinement->current_blink_duration_ns;
 
 		time_duration_ns new_offset_ns =
 		    ((refinement->binary_search_state.left_bound_ns + refinement->binary_search_state.right_bound_ns) /
 		     2);
 		// Set the new offset so that we're moving the right edge of the blink to the left edge of the exposure
-		set_offset_duration(refinement, new_offset_ns - refinement->current_blink_duration_ns,
+		set_offset_duration(refinement, 0, new_offset_ns - refinement->current_blink_duration_ns,
 		                    refinement->current_blink_duration_ns);
 	} else {
 		LOG_DEBUG(refinement, "Device has been seen, advancing binary search with left side closer");
 
 		// We saw the device
 		refinement->binary_search_state.right_bound_ns =
-		    refinement->current_offset_ns + refinement->current_blink_duration_ns;
+		    refinement->current_blink_fudge_ns + refinement->current_blink_duration_ns;
 
 		time_duration_ns new_offset_ns =
 		    (refinement->binary_search_state.left_bound_ns + refinement->binary_search_state.right_bound_ns) /
 		    2;
 		// Set the new offset so that we're moving the right edge of the blink to the left edge of the exposure
-		set_offset_duration(refinement, new_offset_ns - refinement->current_blink_duration_ns,
+		set_offset_duration(refinement, 0, new_offset_ns - refinement->current_blink_duration_ns,
 		                    refinement->current_blink_duration_ns);
 	}
 
@@ -264,17 +324,101 @@ handle_find_left_edge(struct t_led_sync_refinement *refinement)
 	            change_good_cutoff(refinement);
 	if (done) {
 		// We found a good enough offset for the left edge, we can maintain the offset now.
-		refinement->found_left_edge_ns = refinement->current_offset_ns + refinement->current_blink_duration_ns;
+		refinement->found_left_edge_ns =
+		    refinement->current_blink_fudge_ns + refinement->current_blink_duration_ns;
 
 		LOG_DEBUG(refinement,
 		          "Found left edge at offset: %" PRId64 "ns. Difference %" PRId64
 		          "ns was lower than cutoff %" PRId64 "ns, moving to maintain offset phase",
-		          refinement->current_offset_ns,
+		          refinement->current_blink_fudge_ns,
 		          refinement->binary_search_state.right_bound_ns -
 		              refinement->binary_search_state.left_bound_ns,
 		          change_good_cutoff(refinement));
 
-		set_phase_locked(refinement, T_LED_SYNC_SEARCH_PHASE_MAINTAIN_OFFSET);
+		// The visibility window is how much of the time window the LEDs were visible for
+		time_duration_ns visibility_window_ns =
+		    refinement->found_right_edge_ns - refinement->current_blink_fudge_ns;
+
+		// The real LED on period is the amount of time the LEDs were actually visible to the camera for
+		time_duration_ns real_led_on_window_ns = visibility_window_ns - (refinement->exposure_time_ns);
+		LOG_DEBUG(refinement,
+		          "Found left edge at offset: %" PRId64 "ns, right edge at offset: %" PRId64
+		          "ns, visibility window: %" PRId64 "ns, real LED on window: %" PRId64 "ns",
+		          refinement->found_left_edge_ns, refinement->found_right_edge_ns, visibility_window_ns,
+		          real_led_on_window_ns);
+
+		// We've found the latency offset, so if we're not optimizing blink duration, we can move to just
+		// maintaining the offset now.
+		if (refinement->options.flags & T_LED_SYNC_REFINEMENT_FLAGS_BLINK_DURATION) {
+			set_phase_locked(refinement, T_LED_SYNC_SEARCH_PHASE_REFINE_BLINK_DURATION);
+		} else {
+			set_phase_locked(refinement, T_LED_SYNC_SEARCH_PHASE_MAINTAIN_OFFSET);
+		}
+	}
+}
+
+static void
+handle_refine_blink_duration(struct t_led_sync_refinement *refinement)
+{
+	if (refinement->frames_since_last_visually_seen > MAX_SAMPLE_LATENCY) {
+		LOG_DEBUG(refinement, "Device hasn't been seen for %" PRIu32 " frames, trying shorter blink duration",
+		          refinement->frames_since_last_visually_seen);
+
+		if (refinement->blink_time_refinement_state.backing_off) {
+			// Backing off still didn't work, just go back to the start and hope for the best.
+			time_duration_ns new_blink_duration = refinement->options.initial_blink_duration_ns;
+			set_centered_duration(refinement, new_blink_duration);
+
+			LOG_DEBUG(refinement,
+			          "Backing off didn't work, resetting blink duration to initial value: %" PRId64 "ns",
+			          new_blink_duration);
+
+			set_phase_locked(refinement, T_LED_SYNC_SEARCH_PHASE_MAINTAIN_OFFSET);
+			return;
+		}
+
+		// We didn't see the device, try increasing the blink duration again to back off
+		time_duration_ns new_blink_duration =
+		    refinement->blink_time_refinement_state.last_good_blink_duration_ns;
+
+		set_centered_duration(refinement, new_blink_duration);
+		refinement->blink_time_refinement_state.backing_off = true;
+
+		LOG_DEBUG(refinement, "Trying to back off to last good blink duration: %" PRId64 "ns",
+		          new_blink_duration);
+	} else {
+		if (refinement->blink_time_refinement_state.backing_off) {
+			// We backed off and it worked, so now we found the minimum blink duration that doesn't cause
+			// instability, we can stop refining.
+			LOG_DEBUG(refinement,
+			          "Back off worked, found good blink duration: %" PRId64 "ns, stopping refinement",
+			          refinement->current_blink_duration_ns);
+			set_phase_locked(refinement, T_LED_SYNC_SEARCH_PHASE_MAINTAIN_OFFSET);
+			return;
+		}
+
+		time_duration_ns search_period_ns = get_search_period_locked(refinement);
+		time_duration_ns new_blink_duration_ns = refinement->current_blink_duration_ns - search_period_ns;
+
+		// We saw the device, this is a good blink duration, save it in case we need to back off.
+		refinement->blink_time_refinement_state.last_good_blink_duration_ns =
+		    refinement->current_blink_duration_ns;
+		refinement->blink_time_refinement_state.backing_off = false;
+
+		LOG_DEBUG(refinement,
+		          "Device has been seen, trying shorter blink duration: %" PRId64 "ns (was %" PRId64 "ns)",
+		          new_blink_duration_ns, refinement->current_blink_duration_ns);
+
+		if (new_blink_duration_ns < refinement->options.min_blink_duration_ns) {
+			LOG_DEBUG(refinement,
+			          "New blink duration %" PRId64 "ns was below minimum blink duration %" PRId64
+			          "ns, stopping refinement",
+			          new_blink_duration_ns, refinement->options.min_blink_duration_ns);
+			set_phase_locked(refinement, T_LED_SYNC_SEARCH_PHASE_MAINTAIN_OFFSET);
+			return;
+		}
+
+		set_centered_duration(refinement, new_blink_duration_ns);
 	}
 }
 
@@ -339,6 +483,10 @@ handle_timing_event_locked(struct t_led_sync_refinement *refinement,
 		handle_find_left_edge(refinement);
 		break;
 	}
+	case T_LED_SYNC_SEARCH_PHASE_REFINE_BLINK_DURATION: {
+		handle_refine_blink_duration(refinement);
+		break;
+	}
 	case T_LED_SYNC_SEARCH_PHASE_MAINTAIN_OFFSET: {
 		handle_maintain_offset(refinement);
 		break;
@@ -380,13 +528,16 @@ t_led_sync_refinement_init(struct t_led_sync_refinement *refinement,
 	    .has_sample_for_driver = true,
 	    .sample_for_driver =
 	        {
-	            .fudge_offset_ns = refinement->current_offset_ns,
-	            .blink_duration_ns = refinement->current_blink_duration_ns,
+	            .timestamp.device_host_latency_ns = 0,
+	            .timestamp_mode = T_LED_SYNC_SAMPLE_TIMESTAMP_MODE_DEVICE_HOST_LATENCY,
+	            .fudge_offset_ns = 0,
+	            .blink_duration_ns = options->initial_blink_duration_ns,
 	        },
 	    .sample_applied = false,
 
 	    .phase = T_LED_SYNC_SEARCH_PHASE_INIT,
-	    .current_offset_ns = 0,
+	    .current_latency_offset_ns = 0,
+	    .current_blink_fudge_ns = 0,
 	    .current_blink_duration_ns = options->initial_blink_duration_ns,
 	    .frames_since_last_visually_seen = 0,
 	    .current_sequence_id = 0,
@@ -414,6 +565,11 @@ t_led_sync_refinement_init(struct t_led_sync_refinement *refinement,
 	u_var_add_gui_header(refinement, NULL, "Options");
 	u_var_add_ro_i32(refinement, (int32_t *)&refinement->options.flags, "flags");
 	u_var_add_ro_i64_ns(refinement, &refinement->options.initial_blink_duration_ns, "initial_blink_duration_ns");
+	u_var_add_ro_i64_ns(refinement, &refinement->options.min_blink_duration_ns, "min_blink_duration_ns");
+	u_var_add_ro_i64_ns(refinement, &refinement->options.max_blink_duration_ns, "max_blink_duration_ns");
+	u_var_add_ro_i64_ns(refinement, &refinement->options.time_to_resync_ns, "time_to_resync_ns");
+	u_var_add_ro_u32(refinement, &refinement->options.settle_frames, "settle_frames");
+	u_var_add_ro_i64_ns(refinement, &refinement->options.latency_cap_ns, "latency_cap_ns");
 
 	u_var_add_gui_header(refinement, NULL, "Exposure Info");
 	u_var_add_bool(refinement, &refinement->has_exposure_time, "Has Exposure Time");
@@ -422,12 +578,17 @@ t_led_sync_refinement_init(struct t_led_sync_refinement *refinement,
 
 	u_var_add_gui_header(refinement, NULL, "Driver Sample");
 	u_var_add_bool(refinement, &refinement->has_sample_for_driver, "Has Sample For Driver");
+	u_var_add_i32(refinement, (int32_t *)&refinement->sample_for_driver.timestamp_mode, "Sample Timestamp Mode");
+	u_var_add_ro_i64_ns(refinement, &refinement->sample_for_driver.timestamp.device_host_latency_ns,
+	                    "Sample Device Host Latency (ns)");
 	u_var_add_ro_i64_ns(refinement, &refinement->sample_for_driver.fudge_offset_ns, "Sample Fudge Offset (ns)");
 	u_var_add_ro_i64_ns(refinement, &refinement->sample_for_driver.blink_duration_ns, "Sample Blink Duration (ns)");
+	u_var_add_bool(refinement, &refinement->sample_applied, "Sample Applied");
 
 	u_var_add_gui_header(refinement, NULL, "State");
 	u_var_add_ro_u32(refinement, (uint32_t *)&refinement->phase, "phase");
-	u_var_add_ro_i64_ns(refinement, &refinement->current_offset_ns, "current_offset_ns");
+	u_var_add_ro_i64_ns(refinement, &refinement->current_latency_offset_ns, "current_latency_offset_ns");
+	u_var_add_ro_i64_ns(refinement, &refinement->current_blink_fudge_ns, "current_blink_fudge_ns");
 	u_var_add_ro_i64_ns(refinement, &refinement->current_blink_duration_ns, "current_blink_duration_ns");
 	u_var_add_ro_u32(refinement, &refinement->frames_since_last_visually_seen, "frames_since_last_visually_seen");
 	u_var_add_ro_u32(refinement, &refinement->current_sequence_id, "current_sequence_id");
@@ -437,6 +598,16 @@ t_led_sync_refinement_init(struct t_led_sync_refinement *refinement,
 	u_var_add_ro_i64_ns(refinement, &refinement->binary_search_state.left_bound_ns, "binary_search.left_bound_ns");
 	u_var_add_ro_i64_ns(refinement, &refinement->binary_search_state.right_bound_ns,
 	                    "binary_search.right_bound_ns");
+	u_var_add_ro_i64_ns(refinement, &refinement->blink_time_refinement_state.last_good_blink_duration_ns,
+	                    "blink_time_refinement.last_good_blink_duration_ns");
+	u_var_add_bool(refinement, &refinement->blink_time_refinement_state.backing_off,
+	               "blink_time_refinement.backing_off");
+	u_var_add_ro_i64_ns(refinement, &refinement->optical_driven_offset.driver_host_device_clock_offset_ns,
+	                    "optical_driven_offset.driver_host_device_clock_offset_ns");
+	u_var_add_bool(refinement, &refinement->optical_driven_offset.has_saved_offset,
+	               "optical_driven_offset.has_saved_offset");
+	u_var_add_ro_i64_ns(refinement, &refinement->optical_driven_offset.saved_offset,
+	                    "optical_driven_offset.saved_offset");
 
 	return 0;
 }
@@ -501,5 +672,17 @@ t_led_sync_mark_latest_sample_applied(struct t_led_sync_refinement *refinement, 
 	os_mutex_lock(&refinement->lock);
 	refinement->sample_applied = true;
 	refinement->last_sample_apply_time_ns = apply_time_ns;
+	os_mutex_unlock(&refinement->lock);
+}
+
+void
+t_led_sync_push_host_device_clock_offset(struct t_led_sync_refinement *refinement, time_duration_ns clock_offset_ns)
+{
+	assert(refinement->initialized);
+
+	os_mutex_lock(&refinement->lock);
+	{
+		refinement->optical_driven_offset.driver_host_device_clock_offset_ns = clock_offset_ns;
+	}
 	os_mutex_unlock(&refinement->lock);
 }

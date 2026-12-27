@@ -114,12 +114,18 @@ blubur_s1_hmd_update_inputs(struct xrt_device *xdev)
 {
 	struct blubur_s1_hmd *hmd = blubur_s1_hmd(xdev);
 
+	int64_t now = os_monotonic_get_ns();
+
 	os_mutex_lock(&hmd->input_mutex);
+	bool presence = hmd->input.status & BLUBUR_S1_STATUS_PRESENCE;
 	bool menu = hmd->input.status & BLUBUR_S1_STATUS_BUTTON;
 	os_mutex_unlock(&hmd->input_mutex);
 
-	xdev->inputs[1].value = (union xrt_input_value){.boolean = menu};
-	xdev->inputs[1].timestamp = os_monotonic_get_ns();
+	xdev->inputs[1].value = (union xrt_input_value){.boolean = presence};
+	xdev->inputs[1].timestamp = now;
+
+	xdev->inputs[2].value = (union xrt_input_value){.boolean = menu};
+	xdev->inputs[2].timestamp = now;
 
 	return XRT_SUCCESS;
 }
@@ -137,18 +143,6 @@ blubur_s1_hmd_get_tracked_pose(struct xrt_device *xdev,
 	}
 
 	m_relation_history_get(hmd->relation_history, at_timestamp_ns, out_relation);
-
-	return XRT_SUCCESS;
-}
-
-static xrt_result_t
-blubur_s1_hmd_get_presence(struct xrt_device *xdev, bool *presence)
-{
-	struct blubur_s1_hmd *hmd = blubur_s1_hmd(xdev);
-
-	os_mutex_lock(&hmd->input_mutex);
-	*presence = hmd->input.status & BLUBUR_S1_STATUS_PRESENCE;
-	os_mutex_unlock(&hmd->input_mutex);
 
 	return XRT_SUCCESS;
 }
@@ -177,6 +171,7 @@ blubur_s1_hmd_get_view_poses(struct xrt_device *xdev,
 static void
 blubur_s1_hmd_fill_in_poly_3k(struct blubur_s1_hmd *hmd)
 {
+	// clang-format off
 	hmd->poly_3k_values[0] = (struct u_poly_3k_eye_values){
 	    .channels =
 	        {
@@ -212,15 +207,13 @@ blubur_s1_hmd_fill_in_poly_3k(struct blubur_s1_hmd *hmd)
 	            },
 	        },
 	};
-	// NOTE: these distortion values appear to exhibit the Y offset bug that some WMR headsets do, worked around it
-	//       by copying eye center Y to the other eye
 	hmd->poly_3k_values[1] = (struct u_poly_3k_eye_values){
 	    .channels =
 	        {
 	            {
 	                .display_size = {PANEL_WIDTH, VIEW_SIZE},
 	                .eye_center = {2166.0195141711984f,
-	                               hmd->poly_3k_values->channels[0].eye_center.y /* 693.80762487779759f */},
+	                               693.80762487779759f },
 	                .k =
 	                    {
 	                        1.6848296693566205e-007f,
@@ -231,7 +224,7 @@ blubur_s1_hmd_fill_in_poly_3k(struct blubur_s1_hmd *hmd)
 	            {
 	                .display_size = {PANEL_WIDTH, VIEW_SIZE},
 	                .eye_center = {2164.9567320272263f,
-	                               hmd->poly_3k_values->channels[1].eye_center.y /* 693.8666328641682f */},
+	                               693.8666328641682f },
 	                .k =
 	                    {
 	                        2.2979021408214227e-007f,
@@ -242,7 +235,7 @@ blubur_s1_hmd_fill_in_poly_3k(struct blubur_s1_hmd *hmd)
 	            {
 	                .display_size = {PANEL_WIDTH, VIEW_SIZE},
 	                .eye_center = {2164.0315727658904f,
-	                               hmd->poly_3k_values->channels[2].eye_center.y /* 693.45351818980896f */},
+	                               693.45351818980896f },
 	                .k =
 	                    {
 	                        3.1993667496208384e-007f,
@@ -271,6 +264,7 @@ blubur_s1_hmd_fill_in_poly_3k(struct blubur_s1_hmd *hmd)
 	            },
 	    },
 	};
+	// clang-format on
 
 	for (int i = 0; i < 2; i++) {
 		math_matrix_3x3_inverse(&affine_xform[i], &hmd->poly_3k_values[i].inv_affine_xform);
@@ -529,7 +523,7 @@ blubur_s1_hmd_create(struct os_hid_device *dev, const char *serial)
 	int ret;
 
 	struct blubur_s1_hmd *hmd =
-	    U_DEVICE_ALLOCATE(struct blubur_s1_hmd, U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE, 2, 0);
+	    U_DEVICE_ALLOCATE(struct blubur_s1_hmd, U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE, 3, 0);
 	if (hmd == NULL) {
 		return NULL;
 	}
@@ -603,14 +597,14 @@ blubur_s1_hmd_create(struct os_hid_device *dev, const char *serial)
 	hmd->base.supported.presence = true;
 
 	hmd->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
-	hmd->base.inputs[1].name = XRT_INPUT_BLUBUR_S1_MENU_CLICK;
+	hmd->base.inputs[1].name = XRT_INPUT_GENERIC_HEAD_DETECT;
+	hmd->base.inputs[2].name = XRT_INPUT_BLUBUR_S1_MENU_CLICK;
 
 	hmd->base.binding_profiles = blubur_s1_hmd_binding_profiles;
 	hmd->base.binding_profile_count = ARRAY_SIZE(blubur_s1_hmd_binding_profiles);
 
 	hmd->base.update_inputs = blubur_s1_hmd_update_inputs;
 	hmd->base.get_tracked_pose = blubur_s1_hmd_get_tracked_pose;
-	hmd->base.get_presence = blubur_s1_hmd_get_presence;
 	hmd->base.get_view_poses = blubur_s1_hmd_get_view_poses;
 
 	// Initialize IMU fusion for 3DOF tracking
