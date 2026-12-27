@@ -96,38 +96,84 @@ def marker_error(found, view):
     return max(abs(a - b) for g, w in zip(found, want) for a, b in zip(g, w))
 
 
+class Sway:
+    """The viewer of `hypxr-eyes --source sway`, whose phase is that of the monotonic clock."""
+
+    def __init__(self, at, amplitude, period):
+        self.at, self.amplitude, self.period = at, amplitude, period
+        self.speed = 2 * math.pi / period * amplitude
+        self.acceleration = 2 * math.pi / period * self.speed
+
+    def eyes(self, time_ns):
+        angle = 2 * math.pi * (time_ns % round(self.period * 1e9)) / 1e9 / self.period
+        return eye_pair((self.at[0] + self.amplitude * math.sin(angle), *self.at[1:]))
+
+    def limit(self, beyond_ns, base=0.03, longest=0.02):
+        """How wrong the driver may be that long after the tracker's newest sample, in metres: the eyes go on along a line
+        through two samples that are at most `base` apart, and stay where they are after `longest`."""
+        ahead = min(beyond_ns / 1e9, longest)
+        return self.acceleration * ahead * (ahead + base) / 2 + self.speed * (beyond_ns / 1e9 - ahead) + 1e-6
+
+
+def clock_offset(told, metrics):
+    """From the app's clock to the monotonic one. All frames have to agree on it, to the nanosecond."""
+    shown = {f["display"] for f in session_frames(metrics) if f.get("display")}
+    offsets = Counter(d - t for t, _ in told[len(told) // 2 :][:3] for d in shown)
+    best = max(offsets, key=lambda o: sum(t + o in shown for t, _ in told))
+    return best, sum(t + best in shown for t, _ in told)
+
+
 def test_moving():
-    at, amplitude, period = (0, 0.12, 0.65), 0.1, 4
-    # The last one is asked for pictures further ahead than the tracker predicts by default, and has one that predicts further.
-    for api, layout, late, horizon in (("d3d11", "sbs", 0, 40), ("d3d12", "two", 0, 40), ("d3d11", "sbs", 30, 100)):
-        name = f"{api}, {layout}" + (f", {late} ms further ahead" if late else "")
+    viewer = Sway((0, 0.12, 0.65), 0.1, 4)
+    # How much further ahead pictures are asked for than usual, and how far the tracker predicts, 40 by default. In the
+    # last case nearly all pictures are for a time after the tracker's newest sample.
+    for api, layout, late, horizon in (("d3d11", "sbs", 0, 40), ("d3d12", "two", 0, 40), ("d3d11", "sbs", 30, 100), ("d3d11", "sbs", 30, 40)):
+        name = f"{api}, {layout}" + (f", {late} ms further ahead, tracker {horizon} ms" if late else "")
         print(f"moving: {name}")
         with Rig() as n:
-            n.service(**({"SCREEN3D_COMP_TIME_MS": 6 + late} if late else {}))
-            n.eyes("--horizon", str(horizon), "--source", "sway", "--amplitude", f"{amplitude},0,0", "--period", str(period), "--at", ",".join(map(str, at)))
+            n.service(SCREEN3D_LOG="debug", **({"SCREEN3D_COMP_TIME_MS": 6 + late} if late else {}))
+            n.eyes("--horizon", str(horizon), "--source", "sway", "--amplitude", f"{viewer.amplitude},0,0", "--period", str(viewer.period), "--at", ",".join(map(str, viewer.at)))
             s = n.game(MOD_API=api, MOD_LAYOUT=layout, MOD_FRAMES=1)
             settle(n, 2)
-            pictures = [find_markers(look(n, n.logs / f"moving-{api}-{late}-{i}.png", FULL)) for i in range(8)]
+            pictures = [find_markers(look(n, n.logs / f"moving-{api}-{late}-{horizon}-{i}.png", FULL)) for i in range(8)]
             time.sleep(0.5)
             told = views_and_times(s)[60:]
-            # The app's clock starts when the service does: one unknown offset for the whole run.
-            t0 = told[0][0]
+            offset, same = clock_offset(told, n.metrics)
+            check(f"{name}: the app's clock keeps its distance from ours", same >= len(told) - 1, f"for {same} of {len(told)} frames")
 
-            def error(offset, frame):
-                x = at[0] + amplitude * math.sin(2 * math.pi * ((frame[0] - t0) / 1e9 + offset) / period)
-                return view_error(frame[1], FULL, eye_pair((x, *at[1:])))
+            # By the driver's own account, there is no other way to know which sample had arrived when it was asked.
+            beyond = {}
+            for at, by in re.findall(r"Eyes at (\d+) are (\d+) ns beyond", (n.logs / "service1.log").read_text()):
+                beyond.setdefault(int(at), int(by))
 
-            angle = np.array([2 * math.pi * (t - t0) / 1e9 / period for t, _ in told])
-            x = np.array([(v["pose"][0][0] + v["pose"][1][0]) / 2 for _, v in told])
-            (b_sin, b_cos, _), *_ = np.linalg.lstsq(np.stack([np.sin(angle), np.cos(angle), np.ones_like(angle)], 1), x, rcond=None)
-            best = math.atan2(b_cos, b_sin) / (2 * math.pi) * period
-            worst = max(error(best, f) for f in told)
-            check(f"{name}, moving viewer: views at the time they are for", worst < 1e-5, f"largest error {worst:.1e}, {len(told)} frames")
-            if worst >= 1e-5:
-                off = [i for i, f in enumerate(told) if error(best, f) >= 1e-5]
-                print(f"      {len(off)} frames are off:", *[f"#{i} at {(told[i][0] - t0) / 1e9:.3f} s by {error(best, told[i]):.1e}" for i in off[:12]])
+            inside, after = [], []
+            for i, (t, view) in enumerate(told):
+                eyes, by = viewer.eyes(t + offset), beyond.get(t + offset, 0)
+                off = max(math.dist(p, game_view(FULL, e)[1]) for p, e in zip(view["pose"], eyes))
+                if by == 0:
+                    inside.append((view_error(view, FULL, eyes), off, i))
+                else:
+                    # Right for the eyes that it was made for, and those not too far from the real ones.
+                    x = (view["pose"][0][0] + view["pose"][1][0]) / 2
+                    after.append((view_error(view, FULL, eye_pair((x, *viewer.at[1:]))), off, i, by, viewer.limit(by)))
+
+            if late > 0 and horizon <= 40:
+                check(f"{name}: most pictures are for after the tracker's newest sample", len(after) > len(told) / 2, f"{len(after)} of {len(told)}")
+            else:
+                worst = max(inside, default=(1, 0, 0))
+                check(f"{name}: views at the time they are for", worst[0] < 1e-5, f"largest error {worst[0]:.1e}, {len(inside)} frames")
+            if inside:
+                print("      eyes from where they really are, µm:", percentiles([1e6 * f[1] for f in inside]))
+            if after:
+                worst, closest = max(after), max(after, key=lambda f: f[1] / f[4])
+                check(f"{name}: after the newest sample: views are right for their eyes", worst[0] < 1e-5, f"largest error {worst[0]:.1e}, {len(after)} frames")
+                check(f"{name}: after the newest sample: and the eyes go on as they moved", closest[1] <= closest[4],
+                      f"closest to its limit: {1e3 * closest[1]:.3f} of {1e3 * closest[4]:.3f} mm, {closest[3] / 1e6:.1f} ms after")
+                print("      after the newest sample by, ms:", percentiles([f[3] / 1e6 for f in after]), "| more than 20:", sum(f[3] > 20e6 for f in after))
+                print("      eyes from where they really are, µm:", percentiles([1e6 * f[1] for f in after]))
+
             errors = [min(marker_error(p, v) for _, v in told) for p in pictures]
-            leads = [(f["display"] - f["woke"]) / 1e6 for f in rig.session_frames(n.metrics) if f.get("display") and f.get("woke")][60:]
+            leads = [(f["display"] - f["woke"]) / 1e6 for f in session_frames(n.metrics) if f.get("display") and f.get("woke")][60:]
             print("      from xrWaitFrame's return to the time it predicts, ms:", percentiles(leads))
             check(f"{name}, moving viewer: both eyes' pixels belong to one frame's views", max(errors) <= 4, f"at most {max(errors):.1f} px off in {len(pictures)} pictures")
             s.close()
