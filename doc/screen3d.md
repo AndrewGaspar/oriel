@@ -103,8 +103,12 @@ app wants it.
 
 `s3d_eye_source` is the interface, with one implementation: a page of shared
 memory that HypXRland's `hypxr-eyes` writes, with the positions of both eyes for
-times a little ahead. Between two samples the driver interpolates. Beyond the
-newest it holds, for the tracker has already predicted as far as it can.
+times a little ahead. Between two samples the driver interpolates. After the
+newest the eyes go on as they moved, along the line through two samples that are
+two steps of a 120 Hz tracker apart, for at most 20 ms. Then they stay there. They
+don't go on after a sample in which the tracker saw nobody, until there are enough
+new ones. For a viewer who sways by 10 cm in 4 s this is wrong by less than 0.1 mm
+after 20 ms, where holding the newest position would be 3 mm behind.
 
 The planned second source is HypXRland's protocol `hypxr_viewpoint_v1`. It gives
 the viewer's position relative to the monitor that a window is on, also when that
@@ -122,10 +126,12 @@ window is on, and `s3d_view_setup::size_m` would come with the eyes.
 - A desktop that was held up may go on with its refreshes at another phase. The pacer
   jumps there after three reports that agree. Until then it may predict wrongly.
 - The page with the eyes only reaches so far ahead, 40 ms with `hypxr-eyes` as it is.
-  For a picture that is shown later than that the driver uses the newest eyes there
-  are, so the views of a moving viewer lag. A game that needs more than about 30 ms
-  from `xrWaitFrame` to the screen gets there. A tracker with a longer horizon helps
-  (`hypxr-eyes --horizon 80`). The service's log says so once when it happens.
+  A game that needs more than about 30 ms from `xrWaitFrame` to the screen gets past
+  that, and the driver extrapolates, see above. The service's log says so once, and
+  with `SCREEN3D_LOG=debug` for each picture. A longer `--horizon` avoids it, but then
+  *every* picture uses a prediction that the tracker made that much earlier, with
+  more error and overshoot. A simulated viewer doesn't show that, only a real one
+  can tell which is better.
 - The window's frames never wait for an app. When a picture is not done in time, on
   the CPU or the GPU, the last complete one is shown again, always both eyes from
   the same picture.
@@ -208,6 +214,10 @@ picture would. `sessions` and `launches` also fail if the game loses its device.
 compares the service's open files and memory before and after. `destroy` has an app
 that quits while its GPU is busy, stuck or gone, and one with a failed submit. Both use
 `vk_client.cpp`, which needs neither Proton nor a real fault of the GPU.
+`moving` knows where the simulated viewer is at each time of the monotonic clock. Views
+for times that the tracker's samples cover have to be right to 1e-5. Later ones have
+to be as close as the viewer's acceleration allows. It prints how far the eyes are
+from the real ones in either case.
 `copy_beside_game.py` runs `copy_priority.cpp` beside a game,
 to see whether a queue with a higher priority gets a copy past it.
 
