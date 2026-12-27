@@ -429,6 +429,7 @@ compositor_destroy(struct xrt_compositor *xc)
 
 	// Must be destroyed before Vulkan.
 	comp_swapchain_shared_destroy(&c->base.cscs, vk);
+	comp_relay_destroy(&c->base.cscs.relay);
 
 	comp_renderer_destroy(&c->r);
 
@@ -822,6 +823,11 @@ compositor_init_vulkan(struct comp_compositor *c)
 	c->settings.selected_gpu_index = vk_res.selected_gpu_index;
 	c->settings.client_gpu_deviceLUID = vk_res.client_gpu_deviceLUID;
 	c->settings.client_gpu_deviceLUID_valid = vk_res.client_gpu_deviceLUID_valid;
+
+	if (c->settings.relay_client_images && c->settings.client_gpu_index >= 0 &&
+	    c->settings.client_gpu_index != c->settings.selected_gpu_index) {
+		c->base.cscs.relay = comp_relay_create(vk, c->settings.client_gpu_index);
+	}
 
 	// Tie the lifetimes of swapchains to Vulkan.
 	xrt_result_t xret = comp_swapchain_shared_init(&c->base.cscs, vk);
@@ -1226,6 +1232,10 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	struct comp_vulkan_formats formats = {0};
 	comp_vulkan_formats_check(get_vk(c), &formats);
 	comp_vulkan_formats_limit_to_client_gpu(get_vk(c), c->settings.client_gpu_index, &formats);
+	if (c->base.cscs.relay != NULL) {
+		// Depth stays on the apps' GPU.
+		comp_vulkan_formats_add_depth(&c->base.cscs.relay->vk, &formats);
+	}
 	comp_vulkan_formats_copy_to_info(&formats, info);
 	comp_vulkan_formats_log(c->settings.log_level, &formats);
 
@@ -1242,7 +1252,9 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	    get_vk(c),                                    //
 	    c->settings.use_compute,                      //
 	    XRT_MAX_LAYERS);                              //
-	sys_info->compositor_vk_deviceUUID = c->settings.selected_gpu_deviceUUID;
+	// With a relay all that an app shares with us is on its own GPU, for it there is only that one.
+	sys_info->compositor_vk_deviceUUID =
+	    c->base.cscs.relay != NULL ? c->settings.client_gpu_deviceUUID : c->settings.selected_gpu_deviceUUID;
 	sys_info->client_vk_deviceUUID = c->settings.client_gpu_deviceUUID;
 	sys_info->client_d3d_deviceLUID = c->settings.client_gpu_deviceLUID;
 	sys_info->client_d3d_deviceLUID_valid = c->settings.client_gpu_deviceLUID_valid;

@@ -24,6 +24,8 @@ add_library(
 	comp_scratch.h
 	comp_semaphore.h
 	comp_semaphore.c
+	comp_relay.h
+	comp_relay.c
 	comp_swapchain.h
 	comp_swapchain.c
 	comp_sync.h

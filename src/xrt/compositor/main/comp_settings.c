@@ -31,6 +31,7 @@ DEBUG_GET_ONCE_NUM_OPTION(force_gpu_index, "XRT_COMPOSITOR_FORCE_GPU_INDEX", -1)
 DEBUG_GET_ONCE_OPTION(gpu, "XRT_COMPOSITOR_GPU", NULL)
 DEBUG_GET_ONCE_NUM_OPTION(force_client_gpu_index, "XRT_COMPOSITOR_FORCE_CLIENT_GPU_INDEX", -1)
 DEBUG_GET_ONCE_OPTION(client_gpu, "XRT_COMPOSITOR_CLIENT_GPU", NULL)
+DEBUG_GET_ONCE_OPTION(client_gpu_relay, "XRT_COMPOSITOR_CLIENT_GPU_RELAY", NULL)
 DEBUG_GET_ONCE_NUM_OPTION(desired_mode, "XRT_COMPOSITOR_DESIRED_MODE", -1)
 DEBUG_GET_ONCE_OPTION(present_mode, "XRT_COMPOSITOR_PRESENT_MODE", "fifo")
 DEBUG_GET_ONCE_NUM_OPTION(scale_percentage, "XRT_COMPOSITOR_SCALE_PERCENTAGE", 140)
@@ -187,6 +188,8 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 		s->viewport_scale = 1.0;
 	}
 
+	const char *relay = debug_get_option_client_gpu_relay();
+	s->relay_client_images = relay != NULL ? debug_string_to_bool(relay) : xdev->hmd->fixed_screen.active;
 
 	s->nvidia_display = debug_get_option_nvidia_display();
 	if (debug_get_bool_option_force_nvidia()) {

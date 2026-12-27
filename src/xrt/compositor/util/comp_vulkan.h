@@ -139,6 +139,14 @@ struct comp_vulkan_formats
 };
 
 /*!
+ * Add the depth formats that a device supports, for images that stay on it.
+ *
+ * @ingroup comp_util
+ */
+void
+comp_vulkan_formats_add_depth(struct vk_bundle *vk, struct comp_vulkan_formats *formats);
+
+/*!
  * Fills in a @ref comp_vulkan_formats struct with the supported formats, use
  * @ref comp_vulkan_formats_copy_to_info to fill a compositor info struct.
  *

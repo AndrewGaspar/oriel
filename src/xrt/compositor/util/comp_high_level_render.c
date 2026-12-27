@@ -60,7 +60,8 @@ transfer_cross_device_image(struct vk_bundle *vk,
 	    vk->has_EXT_queue_family_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
 
 	// Same layouts as in the client's release, both halves of a transfer have to name the same two.
-	const VkImageLayout client_layout = vk_csci_get_barrier_optimal_layout(format);
+	const VkImageLayout client_layout =
+	    sc->relay != NULL ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : vk_csci_get_barrier_optimal_layout(format);
 	const VkImageLayout sample_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 	const VkImageMemoryBarrier barrier = {

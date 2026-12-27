@@ -99,6 +99,54 @@ slot_move_and_clear_locked(struct multi_compositor *mc, struct multi_layer_slot 
 }
 
 
+static void
+finish_image(struct xrt_swapchain *xsc, const struct xrt_sub_image *sub)
+{
+	if (xsc == NULL || xsc->finish_image == NULL) {
+		return;
+	}
+
+	xrt_result_t xret = xsc->finish_image(xsc, sub->image_index);
+	if (xret != XRT_SUCCESS) {
+		U_LOG_E("Could not finish image %u, its old contents are shown", sub->image_index);
+	}
+}
+
+/*!
+ * The app's GPU is done with the images of a frame, do the same for what the compositor has to do with them before it can
+ * show them. No lock is needed for the progress slot, the app can't begin a new frame before this one is scheduled.
+ */
+static void
+slot_finish_images(struct multi_layer_slot *slot)
+{
+	COMP_TRACE_MARKER();
+
+	for (uint32_t i = 0; i < slot->layer_count; i++) {
+		struct multi_layer_entry *layer = &slot->layers[i];
+		const struct xrt_layer_data *data = &layer->data;
+
+		switch (data->type) {
+		case XRT_LAYER_PROJECTION:
+			for (uint32_t v = 0; v < data->view_count; v++) {
+				finish_image(layer->xscs[v], &data->proj.v[v].sub);
+			}
+			break;
+		case XRT_LAYER_PROJECTION_DEPTH:
+			for (uint32_t v = 0; v < data->view_count; v++) {
+				finish_image(layer->xscs[v], &data->depth.v[v].sub);
+			}
+			break;
+		case XRT_LAYER_QUAD: finish_image(layer->xscs[0], &data->quad.sub); break;
+		case XRT_LAYER_CUBE: finish_image(layer->xscs[0], &data->cube.sub); break;
+		case XRT_LAYER_CYLINDER: finish_image(layer->xscs[0], &data->cylinder.sub); break;
+		case XRT_LAYER_EQUIRECT1: finish_image(layer->xscs[0], &data->equirect1.sub); break;
+		case XRT_LAYER_EQUIRECT2: finish_image(layer->xscs[0], &data->equirect2.sub); break;
+		default: break;
+		}
+	}
+}
+
+
 /*
  *
  * Event management functions.
@@ -311,6 +359,8 @@ run_func(void *ptr)
 		if (xcf != NULL) {
 			wait_fence(mc, &xcf, frame_id);
 		}
+
+		slot_finish_images(&mc->progress);
 
 		// Sample time outside of lock.
 		int64_t now_ns = os_monotonic_get_ns();
@@ -822,6 +872,8 @@ multi_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handl
 		push_fence_to_wait_thread(mc, frame_id, xcf);
 	} else {
 		// Assume that the app side compositor waited.
+		slot_finish_images(&mc->progress);
+
 		int64_t now_ns = os_monotonic_get_ns();
 
 		os_mutex_lock(&mc->msc->list_and_timing_lock);

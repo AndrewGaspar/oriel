@@ -662,6 +662,12 @@ struct xrt_swapchain
 	 * See xrReleaseSwapchainImage, state tracker needs to track index.
 	 */
 	xrt_result_t (*release_image)(struct xrt_swapchain *xsc, uint32_t index);
+
+	/*!
+	 * Optional, may be NULL. Do what is needed before the compositor can show an image, once the app's GPU has
+	 * finished it. May wait for the GPU, may be called again for the same image.
+	 */
+	xrt_result_t (*finish_image)(struct xrt_swapchain *xsc, uint32_t index);
 };
 
 /*!

@@ -784,6 +784,20 @@ comp_vulkan_formats_limit_to_client_gpu(struct vk_bundle *vk, int client_gpu_ind
 }
 
 void
+comp_vulkan_formats_add_depth(struct vk_bundle *vk, struct comp_vulkan_formats *formats)
+{
+#define SKIP_COLOR(FORMAT)
+#define ADD_DS(FORMAT)                                                                                                 \
+	formats->has_##FORMAT |=                                                                                       \
+	    vk_csci_is_format_supported(vk, VK_FORMAT_##FORMAT, 0, XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL);
+
+	VK_CSCI_FORMATS(SKIP_COLOR, ADD_DS, ADD_DS, ADD_DS)
+
+#undef SKIP_COLOR
+#undef ADD_DS
+}
+
+void
 comp_vulkan_formats_copy_to_info(const struct comp_vulkan_formats *formats, struct xrt_compositor_info *info)
 {
 	uint32_t format_count = 0;

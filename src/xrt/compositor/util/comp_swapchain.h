@@ -11,6 +11,8 @@
 #pragma once
 
 #include "vk/vk_image_allocator.h"
+
+#include "comp_relay.h"
 #include "vk/vk_cmd_pool.h"
 
 #include "util/u_threading.h"
@@ -46,6 +48,9 @@ struct comp_swapchain_shared
 	struct u_threading_stack destroy_swapchains;
 
 	struct vk_cmd_pool pool;
+
+	//! For apps on another GPU, NULL if there are none or they render into our images. Owned by the compositor.
+	struct comp_relay *relay;
 };
 
 /*!
@@ -96,6 +101,10 @@ struct comp_swapchain
 	struct comp_swapchain_shared *cscs;
 
 	struct vk_image_collection vkic;
+
+	//! The images that the app renders into, NULL if those are the ones above.
+	struct comp_relay_images *relay;
+
 	struct comp_swapchain_image images[XRT_MAX_SWAPCHAIN_IMAGES];
 
 	/*!

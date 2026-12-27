@@ -106,6 +106,9 @@ struct comp_settings
 	//! Vulkan device UUID to suggest to clients
 	xrt_uuid_t client_gpu_deviceUUID;
 
+	//! Should apps on another GPU render into images there that we then copy, see @ref comp_relay.
+	bool relay_client_images;
+
 	//! The Windows LUID for the GPU device suggested for D3D clients, never changes.
 	xrt_luid_t client_gpu_deviceLUID;
 

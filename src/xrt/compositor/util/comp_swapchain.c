@@ -205,6 +205,10 @@ swapchain_release_image(struct xrt_swapchain *xsc, uint32_t index)
 
 	VK_TRACE(sc->vk, "RELEASE_IMAGE");
 
+	if (sc->relay != NULL && index < ARRAY_SIZE(sc->relay->changed)) {
+		sc->relay->changed[index] = true;
+	}
+
 	int res = u_index_fifo_push(&sc->fifo, index);
 
 	if (res >= 0) {
@@ -212,6 +216,18 @@ swapchain_release_image(struct xrt_swapchain *xsc, uint32_t index)
 	}
 	// FIFO full
 	return XRT_ERROR_NO_IMAGE_AVAILABLE;
+}
+
+static xrt_result_t
+swapchain_finish_image(struct xrt_swapchain *xsc, uint32_t index)
+{
+	struct comp_swapchain *sc = comp_swapchain(xsc);
+
+	if (sc->relay == NULL || index >= sc->vkic.image_count) {
+		return XRT_SUCCESS;
+	}
+
+	return comp_relay_images_copy(sc->relay, index) == VK_SUCCESS ? XRT_SUCCESS : XRT_ERROR_VULKAN;
 }
 
 
@@ -234,6 +250,7 @@ set_common_fields(struct comp_swapchain *sc,
 	sc->base.base.dec_image_use = swapchain_dec_image_use;
 	sc->base.base.wait_image = swapchain_wait_image;
 	sc->base.base.release_image = swapchain_release_image;
+	sc->base.base.finish_image = swapchain_finish_image;
 	sc->base.base.image_count = image_count;
 	sc->base.limited_unique_id = u_limited_unique_id_get();
 	sc->real_destroy = destroy_func;
@@ -545,7 +562,12 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
 	set_common_fields(sc, destroy_func, vk, cscs, xsccp->image_count);
 
 	// Use the image helper to allocate the images.
-	ret = vk_ic_allocate(vk, info, xsccp->image_count, &sc->vkic);
+	const bool relay = cscs->relay != NULL && !info->cross_device;
+	if (relay) {
+		ret = comp_relay_images_create(cscs->relay, vk, info, xsccp->image_count, &sc->vkic, &sc->relay);
+	} else {
+		ret = vk_ic_allocate(vk, info, xsccp->image_count, &sc->vkic);
+	}
 	if (ret == VK_ERROR_FEATURE_NOT_PRESENT) {
 		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
 	}
@@ -558,25 +580,30 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
 
 	xrt_graphics_buffer_handle_t handles[ARRAY_SIZE(sc->vkic.images)];
 
-	ret = vk_ic_get_handles(vk, &sc->vkic, ARRAY_SIZE(handles), handles);
+	// The images that the app gets.
+	struct vk_bundle *app_vk = relay ? &cscs->relay->vk : vk;
+	struct vk_image_collection *app_vkic = relay ? &sc->relay->app : &sc->vkic;
+
+	ret = vk_ic_get_handles(app_vk, app_vkic, ARRAY_SIZE(handles), handles);
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "Failed to get native handles for images.");
+		comp_relay_images_destroy(&sc->relay);
 		vk_ic_destroy(vk, &sc->vkic);
 		return XRT_ERROR_VULKAN;
 	}
-	for (uint32_t i = 0; i < sc->vkic.image_count; i++) {
+	for (uint32_t i = 0; i < app_vkic->image_count; i++) {
 		sc->base.images[i].handle = handles[i];
-		sc->base.images[i].size = sc->vkic.images[i].size;
-		sc->base.images[i].use_dedicated_allocation = sc->vkic.images[i].use_dedicated_allocation;
+		sc->base.images[i].size = app_vkic->images[i].size;
+		sc->base.images[i].use_dedicated_allocation = app_vkic->images[i].use_dedicated_allocation;
 
 		/*
 		 * Zero plane_count for an ordinary allocation, so an importer
 		 * on the same device keeps taking the historical path.
 		 */
-		sc->base.images[i].drm_format_modifier = sc->vkic.images[i].drm_format_modifier;
-		sc->base.images[i].plane_count = sc->vkic.images[i].plane_count;
-		for (uint32_t p = 0; p < sc->vkic.images[i].plane_count && p < XRT_MAX_IMAGE_PLANES; p++) {
-			const VkSubresourceLayout *from = &sc->vkic.images[i].plane_layouts[p];
+		sc->base.images[i].drm_format_modifier = app_vkic->images[i].drm_format_modifier;
+		sc->base.images[i].plane_count = app_vkic->images[i].plane_count;
+		for (uint32_t p = 0; p < app_vkic->images[i].plane_count && p < XRT_MAX_IMAGE_PLANES; p++) {
+			const VkSubresourceLayout *from = &app_vkic->images[i].plane_layouts[p];
 			struct xrt_image_plane_layout *to = &sc->base.images[i].planes[p];
 
 			to->offset = from->offset;
@@ -586,8 +613,10 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
 		}
 	}
 
-	xrt_result_t res = do_post_create_vulkan_setup(vk, info, sc);
+	// Ours can have another format, for depth that is not shown.
+	xrt_result_t res = do_post_create_vulkan_setup(vk, relay ? &sc->vkic.info : info, sc);
 	if (res != XRT_SUCCESS) {
+		comp_relay_images_destroy(&sc->relay);
 		vk_ic_destroy(vk, &sc->vkic);
 		return res;
 	}
@@ -660,6 +689,8 @@ comp_swapchain_teardown(struct comp_swapchain *sc)
 	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
 		u_graphics_buffer_unref(&sc->base.images[i].handle);
 	}
+
+	comp_relay_images_destroy(&sc->relay);
 
 	vk_ic_destroy(vk, &sc->vkic);
 }

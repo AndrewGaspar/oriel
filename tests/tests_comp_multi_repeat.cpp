@@ -35,6 +35,7 @@ struct Shown
 	int64_t when = 0;
 	struct xrt_swapchain *left = nullptr, *right = nullptr;
 	uint32_t left_image = 0, right_image = 0;
+	bool finished = false;
 };
 
 //! The part that draws to the screen.
@@ -52,6 +53,29 @@ struct Output
 	//! The GPU work of the client's frames is done, or not.
 	std::atomic<bool> gpu_done{true};
 };
+
+//! The swapchain of one eye, counts what is done with it before it is shown.
+struct Eye
+{
+	struct xrt_swapchain base = {};
+	Output *out = nullptr;
+
+	//! The last image that was finished.
+	std::atomic<uint32_t> finished{0};
+	std::atomic<bool> too_early{false};
+};
+
+xrt_result_t
+finish_image(struct xrt_swapchain *xsc, uint32_t index)
+{
+	Eye &eye = *(Eye *)xsc;
+	if (!eye.out->gpu_done) {
+		eye.too_early = true;
+	}
+	os_nanosleep(3 * PERIOD); // Takes time, but not the output's.
+	eye.finished = index;
+	return XRT_SUCCESS;
+}
 
 Output &
 output(struct xrt_compositor *xc)
@@ -118,8 +142,10 @@ setup(Output &out)
 	};
 	xc.layer_projection = [](struct xrt_compositor *xc, struct xrt_device *,
 	                         struct xrt_swapchain *xscs[XRT_MAX_VIEWS], const struct xrt_layer_data *data) {
-		output(xc).current = {0, xscs[0], xscs[1], data->proj.v[0].sub.image_index,
-		                      data->proj.v[1].sub.image_index};
+		const uint32_t left = data->proj.v[0].sub.image_index, right = data->proj.v[1].sub.image_index;
+		output(xc).current = {
+		    0,    xscs[0], xscs[1],
+		    left, right,   ((Eye *)xscs[0])->finished >= left && ((Eye *)xscs[1])->finished >= right};
 		return XRT_SUCCESS;
 	};
 	xc.layer_commit = [](struct xrt_compositor *xc, xrt_graphics_sync_handle_t) {
@@ -142,7 +168,7 @@ get_view_config(struct xrt_compositor_native *, enum xrt_view_type, struct xrt_v
 struct Client
 {
 	struct xrt_compositor_native *xcn = nullptr;
-	struct xrt_swapchain eyes[2] = {};
+	Eye eyes[2] = {};
 	struct xrt_device xdev = {};
 	struct xrt_session_event_sink sink = {};
 
@@ -162,7 +188,7 @@ struct Client
 		data.view_count = 2;
 		data.proj.v[0].sub.image_index = image;
 		data.proj.v[1].sub.image_index = image;
-		struct xrt_swapchain *xscs[XRT_MAX_VIEWS] = {&eyes[0], &eyes[1]};
+		struct xrt_swapchain *xscs[XRT_MAX_VIEWS] = {&eyes[0].base, &eyes[1].base};
 		REQUIRE(xrt_comp_layer_projection(xc, &xdev, xscs, &data) == XRT_SUCCESS);
 
 		REQUIRE(xrt_comp_layer_commit(xc, open("/dev/null", O_RDONLY | O_CLOEXEC)) == XRT_SUCCESS);
@@ -189,8 +215,10 @@ TEST_CASE("comp_multi_repeats_last_complete_frame")
 	client.sink.push_event = [](struct xrt_session_event_sink *, const union xrt_session_event *) {
 		return XRT_SUCCESS;
 	};
-	for (struct xrt_swapchain &xsc : client.eyes) {
-		xsc.reference.count = 1000; // Not from an allocator, so nobody may destroy it.
+	for (Eye &eye : client.eyes) {
+		eye.base.reference.count = 1000; // Not from an allocator, so nobody may destroy it.
+		eye.base.finish_image = finish_image;
+		eye.out = &out;
 	}
 	const struct xrt_session_info xsi = {};
 	REQUIRE(xrt_syscomp_create_native_compositor(xsysc, &xsi, &client.sink, &client.xcn) == XRT_SUCCESS);
@@ -228,8 +256,8 @@ TEST_CASE("comp_multi_repeats_last_complete_frame")
 		std::lock_guard<std::mutex> lock(out.mutex);
 		CHECK(out.shown.size() >= 15);
 		for (const Shown &s : out.shown) {
-			CHECK(s.left == &client.eyes[0]);
-			CHECK(s.right == &client.eyes[1]);
+			CHECK(s.left == &client.eyes[0].base);
+			CHECK(s.right == &client.eyes[1].base);
 			CHECK(s.left_image == 1);
 			CHECK(s.right_image == 1);
 		}
@@ -243,10 +271,14 @@ TEST_CASE("comp_multi_repeats_last_complete_frame")
 		uint32_t last = 1;
 		for (const Shown &s : out.shown) {
 			CHECK(s.left_image == s.right_image);
+			CHECK(s.finished);
 			CHECK(s.left_image >= last);
 			last = s.left_image;
 		}
 	}
+
+	CHECK_FALSE(client.eyes[0].too_early);
+	CHECK_FALSE(client.eyes[1].too_early);
 
 	CHECK(xrt_comp_end_session(xc) == XRT_SUCCESS);
 	xrt_comp_native_destroy(&client.xcn);

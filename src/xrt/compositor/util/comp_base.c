@@ -38,7 +38,15 @@ base_get_swapchain_create_properties(struct xrt_compositor *xc,
                                      const struct xrt_swapchain_create_info *info,
                                      struct xrt_swapchain_create_properties *xsccp)
 {
-	return comp_swapchain_get_create_properties(info, xsccp);
+	struct comp_base *cb = comp_base(xc);
+
+	xrt_result_t xret = comp_swapchain_get_create_properties(info, xsccp);
+	if (cb->cscs.relay != NULL && !info->cross_device) {
+		// We copy from them.
+		xsccp->extra_bits |= XRT_SWAPCHAIN_USAGE_TRANSFER_SRC;
+	}
+
+	return xret;
 }
 
 //! Delegates to code in `comp_swapchain`
@@ -89,7 +97,10 @@ base_create_semaphore(struct xrt_compositor *xc,
 {
 	struct comp_base *cb = comp_base(xc);
 
-	return comp_semaphore_create(&cb->vk, out_handle, out_xcsem);
+	// Such a semaphore can't be shared between GPUs, so it has to be from the one of the app.
+	struct vk_bundle *vk = cb->cscs.relay != NULL ? &cb->cscs.relay->vk : &cb->vk;
+
+	return comp_semaphore_create(vk, out_handle, out_xcsem);
 }
 
 static xrt_result_t
